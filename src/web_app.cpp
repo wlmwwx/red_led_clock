@@ -1,0 +1,502 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <time.h>
+#include "web_app.h"
+#include "config.h"
+#include "settings.h"
+#include "net_mgr.h"
+#include "display.h"
+
+namespace web_app {
+
+static WebServer server(80);
+static uint32_t restartAtMs = 0;  // 非 0 = 到点重启（响应送达后再执行）
+
+// ============================================================
+// 页面（无外部资源，纯内联 HTML/CSS/JS，离线可用）
+// ============================================================
+
+// ---- 设置页（STA 模式首页）----
+static const char PAGE_SETTINGS[] = R"HTML(
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>红灯钟 · 设置</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:14px;background:#151515;color:#eee}
+h1{font-size:1.25em}
+fieldset{border:1px solid #444;border-radius:10px;margin:12px 0;padding:10px 14px}
+legend{color:#f66;font-weight:600;padding:0 6px}
+label{display:block;margin:8px 0 2px;font-size:.88em;color:#aaa}
+input,select{width:100%;box-sizing:border-box;padding:8px;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
+.row{display:flex;gap:10px}.row>div{flex:1}
+button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0}
+button.gray{background:#555}
+.chk label{display:inline-block;margin:10px 14px 0 0;color:#eee;font-size:.95em}
+.chk input{width:auto}
+#st{font-size:.85em;color:#999;white-space:pre-wrap;line-height:1.6}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#333;padding:10px 18px;border-radius:8px;display:none;max-width:90%}
+</style>
+</head>
+<body>
+<h1>🔴 红灯钟 <small>v__VER__</small></h1>
+<fieldset><legend>状态</legend><div id="st">加载中…</div></fieldset>
+<fieldset><legend>显示</legend>
+  <label>亮度 (0-7)</label><input id="bri" type="number" min="0" max="7">
+  <div class="chk">
+    <label><input id="blink" type="checkbox"> 冒号 1Hz 闪烁</label>
+    <label><input id="f24" type="checkbox"> 24 小时制</label>
+    <label><input id="blank" type="checkbox"> 熄灭小时前导零 (9:41)</label>
+  </div>
+</fieldset>
+<fieldset><legend>夜间降亮度</legend>
+  <div class="chk"><label><input id="dimEn" type="checkbox"> 启用</label></div>
+  <div class="row">
+    <div><label>开始</label><input id="dimS" type="time"></div>
+    <div><label>结束</label><input id="dimE" type="time"></div>
+    <div><label>降后亮度</label><input id="dimLv" type="number" min="0" max="7"></div>
+  </div>
+</fieldset>
+<fieldset><legend>时区 / NTP</legend>
+  <label>时区</label>
+  <select id="tzSel">
+    <option value="CST-8">中国 UTC+8</option>
+    <option value="JST-9">日本 UTC+9</option>
+    <option value="SGT-8">新加坡 UTC+8</option>
+    <option value="IST-5:30">印度 UTC+5:30</option>
+    <option value="GST-4">海湾 UTC+4</option>
+    <option value="MSK-3">莫斯科 UTC+3</option>
+    <option value="CET-1CEST,M3.5.0,M10.5.0/3">中欧</option>
+    <option value="GMT0">英国 UTC+0</option>
+    <option value="EST5EDT,M3.2.0,M11.1.0">美国东部</option>
+    <option value="PST8PDT,M3.2.0,M11.1.0">美国西部</option>
+    <option value="UTC0">UTC</option>
+    <option value="__custom">自定义…</option>
+  </select>
+  <input id="tz" style="display:none" placeholder="POSIX TZ，如 CST-8">
+  <div class="row">
+    <div><label>NTP 主服务器</label><input id="ntp1"></div>
+    <div><label>NTP 备服务器</label><input id="ntp2"></div>
+  </div>
+</fieldset>
+<button onclick="save()">保存设置</button>
+<button class="gray" onclick="api('resync')">立即同步 NTP</button>
+<hr style="border-color:#333">
+<button class="gray" onclick="api('reprovision')">重进配网模式</button>
+<button class="gray" onclick="api('reboot')">重启设备</button>
+<button onclick="wipe()">恢复出厂</button>
+<a href="/probe"><button class="gray">段码探测 →</button></a>
+<div id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);
+function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3000);}
+async function load(){
+  const s=await (await fetch('/api/status')).json();
+  $('st').textContent =
+    `模式: ${s.mode==='portal'?'配网热点 '+s.ap:'WiFi客户端'}   IP: ${s.ip}\n`+
+    `SSID: ${s.ssid||'—'}   信号: ${s.rssi}dBm   时间: ${s.now}\n`+
+    `NTP: ${s.sync?'已同步':'未同步'}   上次校准: ${s.lastSync||'—'}\n`+
+    `运行: ${s.up}s   空闲内存: ${s.heap}B`;
+  $('bri').value=s.bri; $('blink').checked=s.blink; $('f24').checked=s.f24; $('blank').checked=s.blank;
+  $('dimEn').checked=s.dimEn; $('dimS').value=s.dimS; $('dimE').value=s.dimE; $('dimLv').value=s.dimLv;
+  const matched=[...$('tzSel').options].some(o=>o.value===s.tz);
+  $('tzSel').value=matched?s.tz:'__custom';
+  $('tz').style.display=matched?'none':'block';
+  $('tz').value=s.tz; $('ntp1').value=s.ntp1; $('ntp2').value=s.ntp2;
+}
+$('tzSel').onchange=()=>{const c=$('tzSel').value==='__custom';
+  $('tz').style.display=c?'block':'none';
+  if(!c)$('tz').value=$('tzSel').value;};
+async function save(){
+  const p=new URLSearchParams({
+    bri:$('bri').value, blink:$('blink').checked?'1':'0', f24:$('f24').checked?'1':'0',
+    blank:$('blank').checked?'1':'0', dimEn:$('dimEn').checked?'1':'0',
+    dimS:$('dimS').value, dimE:$('dimE').value, dimLv:$('dimLv').value,
+    tz:$('tz').value||'CST-8', ntp1:$('ntp1').value, ntp2:$('ntp2').value});
+  const r=await (await fetch('/api/save',{method:'POST',body:p})).json();
+  toast(r.ok?'已保存':'保存失败'); load();
+}
+async function api(ep){
+  const r=await (await fetch('/api/'+ep,{method:'POST',body:''})).json();
+  toast(r.msg||((r.ok?'':'失败 ')+ep));
+}
+async function wipe(){
+  if(!confirm('清除全部配置（含 WiFi）并重启？'))return;
+  await fetch('/api/factory',{method:'POST',body:''});
+  toast('已恢复出厂，重启中…');
+}
+load(); setInterval(load,5000);
+</script>
+</body></html>
+)HTML";
+
+// ---- 配网门户页（AP 模式首页，captive portal）----
+static const char PAGE_PORTAL[] = R"HTML(
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>红灯钟 · 配网</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#151515;color:#eee}
+h1{font-size:1.3em}
+fieldset{border:1px solid #444;border-radius:10px;margin:14px 0;padding:12px 14px}
+legend{color:#f66;font-weight:600;padding:0 6px}
+label{display:block;margin:10px 0 4px;font-size:.88em;color:#aaa}
+input,select{width:100%;box-sizing:border-box;padding:9px;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
+button{padding:10px 16px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:1em;margin:4px 6px 4px 0}
+button.gray{background:#555}
+p{color:#999;font-size:.85em}
+</style>
+</head>
+<body>
+<h1>🔴 红灯钟 · 配网</h1>
+<p>设备尚未联网。选择 WiFi 并输入密码，保存后设备会自动重启并连接。</p>
+<fieldset><legend>选择 WiFi</legend>
+  <label>扫描到的网络</label><select id="net"><option>扫描中…</option></select>
+  <button class="gray" onclick="scan()">重新扫描</button>
+  <label>或手动输入 SSID</label><input id="ssid">
+  <label>密码</label><input id="pass" type="password">
+  <button onclick="go()">连接并保存</button>
+</fieldset>
+<script>
+const $=id=>document.getElementById(id);
+async function scan(){
+  $('net').innerHTML='<option>扫描中…</option>';
+  try{
+    const l=await (await fetch('/api/scan')).json();
+    $('net').innerHTML='<option value="">— 选择网络 —</option>'+
+      l.map(n=>`<option value="${n.s}">${n.s} (${n.r}dBm)</option>`).join('');
+  }catch(e){$('net').innerHTML='<option value="">扫描失败，可手动输入</option>';}
+}
+$('net').onchange=()=>{if($('net').value)$('ssid').value=$('net').value;};
+async function go(){
+  if(!$('ssid').value){alert('请输入 SSID');return;}
+  const p=new URLSearchParams({ssid:$('ssid').value,pass:$('pass').value});
+  await fetch('/api/savewifi',{method:'POST',body:p});
+  document.body.innerHTML='<h1>✅ 已保存，设备正在重启并连接 '+$('ssid').value+' …</h1>'+
+    '<p>稍后请连接同一网络，访问 <b>http://redclock.local</b>（或路由器分配的 IP）。</p>';
+}
+scan();
+</script>
+</body></html>
+)HTML";
+
+// ---- 段码映射探测页 ----
+static const char PAGE_PROBE[] = R"HTML(
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>红灯钟 · 段码探测</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:14px;background:#151515;color:#eee}
+h1{font-size:1.25em}
+p.hint{color:#999;font-size:.85em;line-height:1.7}
+fieldset{border:1px solid #444;border-radius:10px;margin:12px 0;padding:10px 14px}
+legend{color:#f66;font-weight:600;padding:0 6px}
+input{box-sizing:border-box;padding:8px;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
+button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0}
+button.gray{background:#555}
+</style>
+</head>
+<body>
+<h1>🔧 段码映射探测</h1>
+<p class="hint">
+显存 = 16 字节(addr 0-15) × 8 位(bit 0-7)。当前驱动假设：addr 对应芯片 SEG1-16，bit 对应 GRID1-8（假设错了也只需照实测结果填表，不用改驱动）。<br>
+流程：① 用下方工具逐个点亮单元，记录"哪个灯亮" → ② 填 include/segmap.h → ③ 用"测试图案"验证。<br>
+注意：点亮的是<b>原始显存单元</b>，不经过映射表；测试图案才经过映射表。
+</p>
+<fieldset><legend>单点亮 / 灭</legend>
+  addr <input id="a" type="number" min="0" max="15" value="0" style="width:70px">
+  bit <input id="b" type="number" min="0" max="7" value="0" style="width:70px">
+  <button onclick="cell(1)">点亮</button>
+  <button class="gray" onclick="cell(0)">熄灭</button>
+  <button class="gray" onclick="clr()">全灭</button>
+</fieldset>
+<fieldset><legend>自动扫描 <span id="sc"></span></legend>
+  <button id="sb" onclick="scanStart()">开始扫描 (addr0-15 × bit0-7)</button>
+  <button class="gray" onclick="scanStop()">停止</button>
+  <p class="hint">每个单元停留 <input id="ms" type="number" value="1200" style="width:90px"> ms。看到灯亮时，把"当前 addr/bit ↔ 亮的那段"记下来。</p>
+</fieldset>
+<fieldset><legend>测试图案（依赖 segmap.h 当前内容）</legend>
+  <button onclick="pat('1234')">12:34</button>
+  <button onclick="pat('8888')">88:88</button>
+  <button onclick="pat('dash')">----</button>
+  <button class="gray" onclick="pat('off')">全灭</button>
+  <button class="gray" onclick="pat('clock')">退出探测/恢复时钟</button>
+</fieldset>
+<fieldset><legend>亮度</legend>
+  <input id="bri" type="range" min="0" max="7" style="width:60%" oninput="briSet(this.value)">
+  <button class="gray" onclick="briSet(8)">显示关</button>
+  <button class="gray" onclick="briRestore()">恢复设置亮度</button>
+</fieldset>
+<script>
+const $=id=>document.getElementById(id);
+async function post(ep,p){await fetch('/api/'+ep,{method:'POST',body:new URLSearchParams(p)});}
+function cell(on){post('cell',{a:$('a').value,b:$('b').value,on:on?1:0});}
+function clr(){post('cell',{a:0,b:0,clear:1});}
+let timer=null,idx=0;
+function scanStart(){
+  if(timer)return; idx=0; $('sb').textContent='扫描中…';
+  const ms=Math.max(300,+$('ms').value||1200);
+  timer=setInterval(async()=>{
+    if(idx>=128){scanStop();return;}
+    const a=idx>>3,b=idx&7;
+    $('sc').textContent=`— 当前 addr${a} bit${b}`;
+    if(idx>0){const p=idx-1;await post('cell',{a:p>>3,b:p&7,on:0});}
+    await post('cell',{a:a,b:b,on:1});
+    idx++;
+  },ms);
+}
+function scanStop(){
+  clearInterval(timer); timer=null;
+  $('sb').textContent='开始扫描 (addr0-15 × bit0-7)'; $('sc').textContent='';
+  clr();
+}
+function pat(p){post('pat',{p:p});}
+function briSet(v){post('bri',{v:v});}
+function briRestore(){post('bri',{restore:1});}
+</script>
+</body></html>
+)HTML";
+
+// ============================================================
+// 工具
+// ============================================================
+
+static void jsonEsc(const char *in, char *out, size_t n) {
+  size_t j = 0;
+  for (size_t i = 0; in[i] && j < n - 1; i++) {
+    char c = in[i];
+    if (c == '"' || c == '\\') { out[j++] = '\\'; }
+    if (j < n - 1) out[j++] = c;
+  }
+  out[j] = 0;
+}
+
+static void ok() { server.send(200, "application/json", "{\"ok\":true}"); }
+
+// ============================================================
+// 处理器
+// ============================================================
+
+static void hRoot() {
+  if (net_mgr::inPortal()) {
+    server.send(200, "text/html", PAGE_PORTAL);
+  } else {
+    String page = PAGE_SETTINGS;
+    page.replace("__VER__", FIRMWARE_VER);
+    server.send(200, "text/html", page);
+  }
+}
+
+static void hSave() {
+  ClockSettings n = settings_snapshot();
+  n.brightness = (uint8_t)constrain(server.arg("bri").toInt(), 0, 7);
+  n.blink      = server.arg("blink") == "1";
+  n.fmt24      = server.arg("f24") == "1";
+  n.blankLead  = server.arg("blank") == "1";
+  n.dimEnable  = server.arg("dimEn") == "1";
+  strlcpy(n.dimStart, server.arg("dimS").c_str(), sizeof(n.dimStart));
+  strlcpy(n.dimEnd,   server.arg("dimE").c_str(),   sizeof(n.dimEnd));
+  n.dimLevel = (uint8_t)constrain(server.arg("dimLv").toInt(), 0, 7);
+  strlcpy(n.tz,   server.arg("tz").c_str(),   sizeof(n.tz));
+  strlcpy(n.ntp1, server.arg("ntp1").c_str(), sizeof(n.ntp1));
+  strlcpy(n.ntp2, server.arg("ntp2").c_str(), sizeof(n.ntp2));
+  if (!n.tz[0])   strlcpy(n.tz,   "CST-8",          sizeof(n.tz));
+  if (!n.ntp1[0]) strlcpy(n.ntp1, "ntp.aliyun.com", sizeof(n.ntp1));
+  if (!n.ntp2[0]) strlcpy(n.ntp2, "pool.ntp.org",   sizeof(n.ntp2));
+  settings_commit(n);
+  net_mgr::applySettings();
+  ok();
+}
+
+static void hSaveWifi() {
+  String s = server.arg("ssid");
+  if (!s.length()) {
+    server.send(400, "application/json", "{\"ok\":false,\"msg\":\"需要 ssid\"}");
+    return;
+  }
+  ClockSettings n = settings_snapshot();
+  strlcpy(n.ssid, s.c_str(), sizeof(n.ssid));
+  strlcpy(n.pass, server.arg("pass").c_str(), sizeof(n.pass));
+  settings_commit(n);
+  restartAtMs = millis() + 2000;  // 先让响应送达，再重启进 STA
+  server.send(200, "text/html",
+              "<meta charset='utf-8'><body style='background:#151515;color:#eee;"
+              "font-family:system-ui'>已保存 WiFi，设备正在重启并尝试连接…</body>");
+}
+
+static void hScan() {
+  int n = WiFi.scanNetworks();
+  String out = "[";
+  char esc[66];
+  for (int i = 0; i < n; i++) {
+    if (i) out += ",";
+    jsonEsc(WiFi.SSID(i).c_str(), esc, sizeof(esc));
+    out += "{\"s\":\"";
+    out += esc;
+    out += "\",\"r\":";
+    out += String(WiFi.RSSI(i));
+    out += "}";
+  }
+  out += "]";
+  WiFi.scanDelete();
+  server.send(200, "application/json", out);
+}
+
+static void hCell() {
+  UiCmd c;
+  memset(&c, 0, sizeof(c));
+  if (server.arg("clear").toInt()) {
+    c.type = UiCmdType::ClearRaw;
+  } else {
+    c.type = UiCmdType::RawCell;
+    c.addr = (uint8_t)(server.arg("a").toInt() & 0x0F);
+    c.mask = (uint8_t)(1u << (server.arg("b").toInt() & 0x07));
+    c.on   = server.arg("on").toInt() != 0;
+  }
+  display_push(c);
+  ok();
+}
+
+static void hPat() {
+  String p = server.arg("p");
+  UiCmd c;
+  memset(&c, 0, sizeof(c));
+  if (p == "clock") {
+    c.type = UiCmdType::ExitProbe;
+  } else {
+    c.type = UiCmdType::Pattern;
+    for (int i = 0; i < 4; i++) c.d[i] = -1;
+    if (p == "1234")      { c.d[0]=1; c.d[1]=2; c.d[2]=3; c.d[3]=4; c.colon = true; }
+    else if (p == "8888") { c.d[0]=8; c.d[1]=8; c.d[2]=8; c.d[3]=8; c.colon = true; }
+    else if (p == "dash") { for (int i = 0; i < 4; i++) c.d[i] = -2; }
+    else if (p == "off")  { }
+    else {
+      server.send(400, "application/json", "{\"ok\":false,\"msg\":\"bad pattern\"}");
+      return;
+    }
+  }
+  display_push(c);
+  ok();
+}
+
+static void hBri() {
+  UiCmd c;
+  memset(&c, 0, sizeof(c));
+  c.type = UiCmdType::ProbeBri;
+  if (server.arg("restore").toInt()) c.bri = 255;
+  else c.bri = (uint8_t)(server.arg("v").toInt() & 0x0F);
+  display_push(c);
+  ok();
+}
+
+static void hStatus() {
+  ClockSettings cfg = settings_snapshot();
+  bool portal = net_mgr::inPortal();
+  bool wifiUp = !portal && WiFi.status() == WL_CONNECTED;
+
+  char ip[16];
+  strlcpy(ip, portal ? WiFi.softAPIP().toString().c_str()
+                     : (WiFi.localIP().toString().c_str()),
+          sizeof(ip));
+  char apEsc[28], ssidEsc[36], tzEsc[50], n1Esc[50], n2Esc[50];
+  jsonEsc(net_mgr::apSsid(), apEsc, sizeof(apEsc));
+  jsonEsc(cfg.ssid, ssidEsc, sizeof(ssidEsc));
+  jsonEsc(cfg.tz,   tzEsc,   sizeof(tzEsc));
+  jsonEsc(cfg.ntp1, n1Esc,   sizeof(n1Esc));
+  jsonEsc(cfg.ntp2, n2Esc,   sizeof(n2Esc));
+
+  char nowS[20] = "-", syncS[20] = "-";
+  if (net_mgr::timeValid()) {
+    time_t t = time(nullptr);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    strftime(nowS, sizeof(nowS), "%m-%d %H:%M:%S", &lt);
+    uint32_t ls = net_mgr::lastSync();
+    if (ls) {
+      time_t l = (time_t)ls;
+      struct tm lm;
+      localtime_r(&l, &lm);
+      strftime(syncS, sizeof(syncS), "%m-%d %H:%M:%S", &lm);
+    }
+  }
+
+  char js[768];
+  snprintf(js, sizeof(js),
+    "{\"mode\":\"%s\",\"ap\":\"%s\",\"ip\":\"%s\",\"wifi\":%d,\"ssid\":\"%s\",\"rssi\":%d,"
+    "\"now\":\"%s\",\"sync\":%d,\"lastSync\":\"%s\",\"up\":%lu,\"heap\":%u,"
+    "\"bri\":%d,\"blink\":%d,\"f24\":%d,\"blank\":%d,"
+    "\"dimEn\":%d,\"dimS\":\"%s\",\"dimE\":\"%s\",\"dimLv\":%d,"
+    "\"tz\":\"%s\",\"ntp1\":\"%s\",\"ntp2\":\"%s\"}",
+    portal ? "portal" : "sta", apEsc, ip, wifiUp ? 1 : 0, ssidEsc,
+    wifiUp ? WiFi.RSSI() : 0,
+    nowS, net_mgr::timeValid() ? 1 : 0, syncS,
+    (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(),
+    cfg.brightness, cfg.blink ? 1 : 0, cfg.fmt24 ? 1 : 0, cfg.blankLead ? 1 : 0,
+    cfg.dimEnable ? 1 : 0, cfg.dimStart, cfg.dimEnd, cfg.dimLevel,
+    tzEsc, n1Esc, n2Esc);
+  server.send(200, "application/json", js);
+}
+
+static void h404() {
+  if (net_mgr::inPortal()) {  // captive portal：未知路径一律重定向到门户
+    server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+    server.send(302, "text/plain", "");
+  } else {
+    server.send(404, "text/plain", "not found");
+  }
+}
+
+static void webTask(void *) {
+  server.on("/", HTTP_GET, hRoot);
+  server.on("/probe", HTTP_GET, []() { server.send(200, "text/html", PAGE_PROBE); });
+  server.on("/api/status", HTTP_GET, hStatus);
+  server.on("/api/save", HTTP_POST, hSave);
+  server.on("/api/savewifi", HTTP_POST, hSaveWifi);
+  server.on("/api/scan", HTTP_GET, hScan);
+  server.on("/api/cell", HTTP_POST, hCell);
+  server.on("/api/pat", HTTP_POST, hPat);
+  server.on("/api/bri", HTTP_POST, hBri);
+  server.on("/api/resync", HTTP_POST, []() { net_mgr::ntp_resync(); ok(); });
+  server.on("/api/reprovision", HTTP_POST, []() {
+    net_mgr::startPortal();
+    String m = String("{\"ok\":true,\"msg\":\"已开启热点 ") + net_mgr::apSsid() + "，请连接后重新打开本页\"}";
+    server.send(200, "application/json", m);
+  });
+  server.on("/api/reboot", HTTP_POST, []() {
+    restartAtMs = millis() + 1500;
+    ok();
+  });
+  server.on("/api/factory", HTTP_POST, []() {
+    settings_clearAll();
+    restartAtMs = millis() + 1500;
+    ok();
+  });
+  server.onNotFound(h404);
+  server.begin();
+  Serial.println("[web] HTTP 服务已启动 (port 80)");
+
+  for (;;) {
+    server.handleClient();
+    if (restartAtMs && millis() > restartAtMs) {
+      Serial.println("[web] 重启...");
+      delay(100);
+      ESP.restart();
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+void begin() {
+  xTaskCreate(webTask, "web", TASK_WEB_STACK, nullptr, TASK_WEB_PRIO, nullptr);
+}
+
+}  // namespace web_app

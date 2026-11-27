@@ -1,0 +1,179 @@
+#include <Arduino.h>
+#include <string.h>
+#include <time.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include "display.h"
+#include "config.h"
+#include "segmap.h"
+#include "tm1629a.h"
+#include "settings.h"
+
+static QueueHandle_t q;
+static uint8_t shadow[16];  // 显存影子，唯一写入方是 UI 任务
+
+// --- 探测模式：网页点亮/图案期间暂停时钟渲染，10 分钟无操作自动恢复 ---
+static bool probeMode = false;
+static uint32_t probeLastMs = 0;
+static const uint32_t PROBE_TIMEOUT_MS = 10UL * 60 * 1000;
+
+// --- 时钟渲染去重：只有画面真变了才碰总线 ---
+static uint8_t lastFont[4];
+static bool lastColon = false;
+static bool lastValid = false;
+static uint8_t lastBri = 0xFF;  // 0xFF = 未初始化，强制首次写入
+
+static uint8_t fontOf(int v) {
+  if (v == -1) return SEG7_BLANK;
+  if (v == -2) return SEG7_DASH;
+  if (v < 0 || v > 9) return SEG7_BLANK;
+  return FONT7_DIGITS[v];
+}
+
+// 按 segmap.h 把一个逻辑数字写进 shadow（段灭时清位，不扰动其他单元）
+static void drawDigit(uint8_t pos, uint8_t font) {
+  for (uint8_t s = 0; s < 7; s++) {
+    const segcell_t &c = SEGMAP[pos][s];
+    if (font & (1 << s)) shadow[c.addr] |= c.mask;
+    else                 shadow[c.addr] &= (uint8_t)~c.mask;
+  }
+}
+
+static void drawColon(bool on) {
+  for (uint8_t i = 0; i < 2; i++) {
+    const segcell_t &c = SEGMAP_COLON[i];
+    if (on) shadow[c.addr] |= c.mask;
+    else    shadow[c.addr] &= (uint8_t)~c.mask;
+  }
+}
+
+static void flushRam() { tm1629a::writeRam(shadow); }
+
+static bool dimNow(const ClockSettings &cfg) {
+  if (!cfg.dimEnable) return false;
+  time_t t = time(nullptr);
+  if (t <= (time_t)TIME_VALID_EPOCH) return false;
+  struct tm lt;
+  localtime_r(&t, &lt);
+  int cur = lt.tm_hour * 60 + lt.tm_min;
+  int s = atoi(cfg.dimStart) * 60 + atoi(cfg.dimStart + 3);
+  int e = atoi(cfg.dimEnd) * 60 + atoi(cfg.dimEnd + 3);
+  return (s <= e) ? (cur >= s && cur < e) : (cur >= s || cur < e);  // 支持跨午夜
+}
+
+static void renderClock() {
+  ClockSettings cfg = settings_snapshot();
+
+  // 未同步前显示 "----"（冒号灭），兼作"没网/没时间"状态指示
+  int v[4] = {-2, -2, -2, -2};
+  bool colon = false;
+  uint8_t bri = cfg.brightness;
+
+  if (time(nullptr) > (time_t)TIME_VALID_EPOCH) {
+    time_t t = time(nullptr);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    int h = cfg.fmt24 ? lt.tm_hour : ((lt.tm_hour % 12 == 0) ? 12 : lt.tm_hour % 12);
+    v[0] = h / 10; v[1] = h % 10;
+    v[2] = lt.tm_min / 10; v[3] = lt.tm_min % 10;
+    if (cfg.blankLead && v[0] == 0) v[0] = -1;
+    colon = cfg.blink ? (((millis() / 500) & 1) == 0) : true;
+    if (dimNow(cfg)) bri = cfg.dimLevel;
+  }
+
+  uint8_t nf[4] = {fontOf(v[0]), fontOf(v[1]), fontOf(v[2]), fontOf(v[3])};
+  if (!lastValid || memcmp(nf, lastFont, 4) != 0 || colon != lastColon) {
+    memcpy(lastFont, nf, 4);
+    lastColon = colon;
+    lastValid = true;
+    memset(shadow, 0, sizeof(shadow));
+    for (int i = 0; i < 4; i++) drawDigit((uint8_t)i, nf[i]);
+    drawColon(colon);
+    flushRam();
+  }
+  if (bri != lastBri) {
+    lastBri = bri;
+    tm1629a::setBrightness(bri);
+  }
+}
+
+static void handleCmd(const UiCmd &c) {
+  probeLastMs = millis();
+  switch (c.type) {
+    case UiCmdType::RawCell:
+      probeMode = true;
+      if (c.addr < 16) {
+        if (c.on) shadow[c.addr] |= c.mask;
+        else      shadow[c.addr] &= (uint8_t)~c.mask;
+        flushRam();
+      }
+      break;
+    case UiCmdType::ClearRaw:
+      probeMode = true;
+      memset(shadow, 0, sizeof(shadow));
+      flushRam();
+      break;
+    case UiCmdType::Pattern: {
+      probeMode = true;
+      memset(shadow, 0, sizeof(shadow));
+      for (int i = 0; i < 4; i++) drawDigit((uint8_t)i, fontOf(c.d[i]));
+      drawColon(c.colon);
+      flushRam();
+      break;
+    }
+    case UiCmdType::ProbeBri:
+      probeMode = true;
+      // 直接写、绕过去重（displayOff 后必须能再点亮）
+      if (c.bri == 255)      { lastBri = g_cfg.brightness; tm1629a::setBrightness(g_cfg.brightness); }
+      else if (c.bri == 8)   { tm1629a::displayOff(); }
+      else                   { lastBri = c.bri; tm1629a::setBrightness(c.bri); }
+      break;
+    case UiCmdType::ExitProbe:
+      probeMode = false;
+      lastValid = false;   // 强制整屏重画
+      lastBri = 0xFF;      // 强制重写亮度
+      renderClock();
+      break;
+  }
+}
+
+static void uiTask(void *) {
+  UiCmd c;
+  uint32_t lastTick = 0;
+  for (;;) {
+    if (xQueueReceive(q, &c, pdMS_TO_TICKS(100)) == pdTRUE) {
+      handleCmd(c);
+    }
+    uint32_t now = millis();
+    if (now - lastTick >= 100) {
+      lastTick = now;
+      if (probeMode && now - probeLastMs > PROBE_TIMEOUT_MS) {
+        probeMode = false;
+        lastValid = false;
+        lastBri = 0xFF;
+      }
+      if (!probeMode) renderClock();
+    }
+  }
+}
+
+void display_init() {
+  q = xQueueCreate(8, sizeof(UiCmd));
+  memset(shadow, 0, sizeof(shadow));
+
+  // 上电自检：点亮全部显存单元 0.8s（未用的 GRID 位写 1 无副作用），
+  // 32 个灯只要有一个不亮就是坏点/断线，一眼定位
+  uint8_t allOn[16];
+  memset(allOn, 0xFF, sizeof(allOn));
+  tm1629a::writeRam(allOn);
+  tm1629a::setBrightness(g_cfg.brightness);
+  delay(800);
+  tm1629a::writeRam(shadow);
+
+  xTaskCreate(uiTask, "ui", TASK_UI_STACK, nullptr, TASK_UI_PRIO, nullptr);
+}
+
+void display_push(const UiCmd &c) {
+  xQueueSend(q, &c, 0);  // 探测命令丢了重发即可，不阻塞网页线程
+}
