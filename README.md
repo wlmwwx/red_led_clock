@@ -32,16 +32,48 @@ pio run -t upload          # 烧录
 pio device monitor         # 串口日志
 ```
 
-首次开机流程：**全屏自检 0.8s**（32 个灯全亮，有坏点一眼可见）→ 显示 `----` →
+首次开机流程：**全屏自检 0.8s**（32 个灯全亮，有坏点一眼可见）→ 随后全屏快闪
+**1 次 / 2 次 / 3 次**（开机阶段指示，见下）→ 显示 `----` →
 自动开热点 → 手机连接 `RedLedClock-XXXX`（开放网络）→ 自动弹出配置页（或手动
 访问 `http://192.168.4.1`）→ 选 WiFi 保存 → 设备重启连网 → NTP 校时 → 正常走时。
 之后访问 `http://redclock.local` 或局域网 IP 进设置页。
 
+## 开机阶段指示（定位开机卡点）
+
+开机时屏幕依次全屏快闪，**闪几次 = 走到了第几步**，不需要串口就能判断卡点。
+闪的是原始显存单元，不依赖还没实测的 segmap.h 映射表。
+
+| 看到 | 含义 |
+|---|---|
+| 0 次 | 卡在 `settings_load()` / `tm1629a::begin()` / 上电自检之前 |
+| 1 次 | 显示和设置已就绪，卡在 `net_mgr::begin()`（网络栈初始化） |
+| 2 次 | 网络栈就绪，卡在 `web_app::begin()` |
+| 3 次 | 全部就绪，启动完成 |
+| 3 次后正常走时、随后又重启 | net / web 任务内部崩溃（热点有没有出现可区分两者） |
+
+不想开机闪灯：`include/config.h` 里把 `BOOT_STAGE_INDICATOR` 改成 0。
+
+## 变砖自救
+
+核心 sdkconfig 里 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`。如果分区表里没有
+`factory` 应用，一旦 bootloader 把 app0 判成 invalid/aborted 就没有可启动的备份
+→ bootloader 调 `esp_restart()` → 无限重启，而且**重新烧录救不回来**（otadata
+还是旧状态），只能整片擦除：
+
+```bash
+pio run -t erase      # 清掉 otadata 和 NVS
+pio run -t upload
+```
+
+本项目用 `partitions.csv` 把 app0 改成了 `factory` 类型：factory 应用永远是
+VALID 状态、不参与回滚，因此永远有一个能启动的兜底，不会再变砖。
+
 ## 段码映射调试 SOP（核心工作流）
 
-> 显存模型：TM1629A 显存 16 字节 × 8 位。驱动**假设**"地址 = SEG1-16，bit =
-> GRID1-8"，该假设尚未实测——但即使错了也**不用改驱动**：映射表项就是"显存里
-> 随便哪个字节哪个位"，照实测结果填表即可。
+> 显存模型：TM1629A 显存 16 字节 × 8 位。驱动原本**假设**"地址 = SEG1-16，bit =
+> GRID1-8"——**实测证明这个假设不成立**（本模块的接线是交错的，addr 里的段字母不
+> 统一）。但这不影响使用：映射表项就是"显存里随便哪个字节哪个位"，照实测结果填表
+> 即可，驱动代码一行都不用改。
 
 1. **探测**：进 `http://<设备IP>/probe`，点"开始扫描"。屏幕上依次点亮各显存
    单元（addr 0-15 × bit 0-7，网页有当前坐标提示）。逐个记录：点亮的是
@@ -51,7 +83,8 @@ pio device monitor         # 串口日志
 2. **填表**：编辑 [`include/segmap.h`](include/segmap.h)（全项目唯一要改的文件）：
    - `SEGMAP[4][7]`：4 位数字 × 7 段（固定顺序 a b c d e f g）→ (addr, mask)
    - `SEGMAP_COLON[2]`：两个秒点
-   - 当前表里是**占位猜测值**（见文件内注释），照记录全部替换。
+   - 表里现在是 **2026-11-28 实测值**（本模块：共用 29 格，闲置 addr1 bit7、
+     addr3 bit6/bit7；两个秒点并联共用 addr1 bit6）。换显示板才需要重测。
 3. **验证**：重编译烧录后回探测页点 `12:34` → `88:88` → `----`，三张图案都对
    即映射正确；然后点"退出探测/恢复时钟"回到正常走时。
 4. 顺带用亮度滑条确认 8 档亮度都有效（档位与占空比的对应以实测为准）。
@@ -91,6 +124,7 @@ web(3)        HTTP 服务（设置页/门户页/探测页/JSON API）
 
 ```
 platformio.ini
+partitions.csv     自定义分区表（app0 = factory，防 OTA 回滚变砖）
 include/config.h    引脚、任务参数、热点名等全局配置
 include/segmap.h    ★ 段码映射表（实机调试唯一要改的文件）
 src/main.cpp        初始化
@@ -112,8 +146,27 @@ src/web_app.*       全部网页与 API（纯内联 HTML，离线可用）
 
 ## FAQ
 
-- **串口没日志**：C3 用原生 USB(CDC)。若你的板子是 USB-UART 桥，需在
-  `build_flags` 加 `-DARDUINO_USB_CDC_ON_BOOT=0`。
+- **串口设备号总在变**（`/dev/ttyACM0` / `ttyACM1` 换着来）：CH343 每次复位后
+  CDC 会重新枚举，节点号会重排。用稳定路径 `/dev/serial/by-id/usb-1a86_USB_Single_Serial_*`，
+  或者直接 `pio device monitor`（它自己找设备）。
+- **串口没日志**：本板 `Serial` = **UART0(GPIO20/21)**，经板载 CH343(USB-UART 桥)
+  出去，就是 `/dev/ttyACM*`，`pio device monitor` 直接能用。板级定义里带了
+  `-DARDUINO_USB_MODE=1`（原生 USB-Serial-JTAG 可用，名为 `USBSerial`），但
+  **不要**再加 `-DARDUINO_USB_CDC_ON_BOOT=1`：那会把 `Serial` 换成原生 USB 口，
+  而这块板只有一个走 CH343 的 USB 口，等于什么都看不到。
+  IDF 的 panic 回溯走 `esp_rom_printf`，也在 UART0 上 → CH343 能直接看到回溯。
+- **一直重启**：先按上面"变砖自救"整片擦除；擦完还是重启，见下面两条。
+- **只有 ESP-ROM 日志、App 一行都不输出、无限重启**：多半是 bootloader 的 SPI 模式
+  选错了。PlatformIO 按 board 的 `build.flash_mode` 挑 bootloader（`dio_*.elf` /
+  `qio_*.elf`），而本板 flash 芯片（0xC2/0x2016）**只能用 DIO**：换 QIO bootloader
+  它就读不到 app，bootloader 直接 `esp_restart()`，于是完全静默地无限重启。
+  现在 `platformio.ini` 用 `board = airm2m_core_esp32c3`（dio），并额外写死
+  `board_build.boot = dio` 兜底。
+- **启动时 lwIP assert**（`tcpip_send_msg_wait_sem ... Invalid mbox`）：web 任务在
+  lwIP 的 TCP/IP 线程起来之前就 `server.begin()` 开 socket 了。两个任务优先级相同，
+  谁先跑不确定。现在 `net_mgr::begin()` 会**同步**做 `WiFi.mode()` 把 TCP/IP 线程
+  拉起来，并且 `main.cpp` 里 `net_mgr::begin()` 必须排在 `web_app::begin()` 前面
+  —— 改启动顺序时留意这条。
 - **太暗/太亮**：先调设置页亮度；仍不满意说明该档位占空比不合适，
   属 TM1629A 档位特性。
 - **时间不对**：先看设置页状态"上次校准"；时区选错最常见（中国应为 UTC+8）。

@@ -1,0 +1,19 @@
+# 分区表 —— 4MB flash
+#
+# 与框架自带 default.csv 的唯一区别：app0 的 SubType 从 ota_0 改成 factory。
+#
+# 为什么要改：核心 sdkconfig 里 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y，
+# 而 default.csv 的两个 app 都是 ota_0/ota_1，没有 factory 应用。一旦 bootloader
+# 把 app0 判为 invalid/aborted，就没有可启动的备份 → bootloader 调 esp_restart()
+# → 无限重启，而且重新烧录救不回来（otadata 还在），只能整片 erase。
+# factory 类型的应用永远处于 VALID 状态、且不参与回滚 → 永远有一个能启动的兜底。
+#
+# app1 保留 ota_1，将来要做 OTA 时直接用。
+#
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  factory, 0x10000, 0x140000,
+app1,     app,  ota_1,   0x150000,0x140000,
+spiffs,   data, spiffs,  0x290000,0x160000,
+coredump, data, coredump,0x3f0000,0x10000,

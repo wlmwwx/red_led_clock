@@ -24,23 +24,34 @@ static void applyDefaults() {
   g_cfg.dimLevel = 1;
 }
 
+// 读一个字符串设置。键不存在时直接用默认值，不用 getString()——
+// arduino 核心在 getString() 里遇到 NVS_NOT_FOUND 会打一条 error 级日志，
+// 全新设备上开机就是一串 "nvs_get_str len fail: xxx NOT_FOUND"，看着像故障。
+static void loadStr(Preferences &p, const char *key, char *dst, size_t dstlen, const char *def) {
+  if (p.isKey(key)) {
+    String s = p.getString(key, def);
+    strlcpy(dst, s.c_str(), dstlen);
+  } else {
+    strlcpy(dst, def, dstlen);
+  }
+}
+
 void settings_load() {
   lock = xSemaphoreCreateMutex();
   applyDefaults();
   nvs.begin("rclock", false);
-  String s;
-  s = nvs.getString("ssid", ""); strlcpy(g_cfg.ssid, s.c_str(), sizeof(g_cfg.ssid));
-  s = nvs.getString("pass", ""); strlcpy(g_cfg.pass, s.c_str(), sizeof(g_cfg.pass));
-  s = nvs.getString("tz",   g_cfg.tz);   strlcpy(g_cfg.tz,   s.c_str(), sizeof(g_cfg.tz));
-  s = nvs.getString("ntp1", g_cfg.ntp1); strlcpy(g_cfg.ntp1, s.c_str(), sizeof(g_cfg.ntp1));
-  s = nvs.getString("ntp2", g_cfg.ntp2); strlcpy(g_cfg.ntp2, s.c_str(), sizeof(g_cfg.ntp2));
+  loadStr(nvs, "ssid", g_cfg.ssid, sizeof(g_cfg.ssid), "");
+  loadStr(nvs, "pass", g_cfg.pass, sizeof(g_cfg.pass), "");
+  loadStr(nvs, "tz",   g_cfg.tz,   sizeof(g_cfg.tz),   "CST-8");
+  loadStr(nvs, "ntp1", g_cfg.ntp1, sizeof(g_cfg.ntp1), "ntp.aliyun.com");
+  loadStr(nvs, "ntp2", g_cfg.ntp2, sizeof(g_cfg.ntp2), "pool.ntp.org");
   g_cfg.brightness = nvs.getUChar("bri",   g_cfg.brightness);
   g_cfg.blink      = nvs.getBool("blink",  g_cfg.blink);
   g_cfg.fmt24      = nvs.getBool("fmt24",  g_cfg.fmt24);
   g_cfg.blankLead  = nvs.getBool("blank",  g_cfg.blankLead);
   g_cfg.dimEnable  = nvs.getBool("dimEn",  g_cfg.dimEnable);
-  s = nvs.getString("dimS", g_cfg.dimStart); strlcpy(g_cfg.dimStart, s.c_str(), sizeof(g_cfg.dimStart));
-  s = nvs.getString("dimE", g_cfg.dimEnd);   strlcpy(g_cfg.dimEnd,   s.c_str(), sizeof(g_cfg.dimEnd));
+  loadStr(nvs, "dimS", g_cfg.dimStart, sizeof(g_cfg.dimStart), "23:00");
+  loadStr(nvs, "dimE", g_cfg.dimEnd,   sizeof(g_cfg.dimEnd),   "07:00");
   g_cfg.dimLevel = nvs.getUChar("dimLv", g_cfg.dimLevel);
   nvs.end();
 }

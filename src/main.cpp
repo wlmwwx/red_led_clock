@@ -19,9 +19,18 @@ void setup() {
 
   settings_load();
   tm1629a::begin(PIN_TM_STB, PIN_TM_CLK, PIN_TM_DIO);
-  display_init();   // 含 0.8s 全屏自检，随后创建 ui 任务
-  web_app::begin();
-  net_mgr::begin();
+  display_init();   // 含 0.8s 全屏自检，随后创建 ui 任务（此时还没开始走时）
+
+  // 开机阶段指示：全屏快闪 N 次 = 已走到第 N 步。
+  // 没有串口/逻辑分析仪时，数闪光次数就能定位卡在哪一步。
+  display_stage(1);            // 显示 + 设置就绪
+  net_mgr::begin();            // 内部同步初始化网络栈（起 lwIP TCP/IP 线程）
+  display_stage(2);            // 网络栈就绪
+  web_app::begin();            // 必须在网络栈之后：server.begin() 要开 socket
+  display_stage(3);            // HTTP 任务已创建
+  display_go_clock();          // 正式开始走时
+
+  Serial.printf("[boot] 启动完成\n");
 }
 
 void loop() {

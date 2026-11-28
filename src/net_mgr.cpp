@@ -87,9 +87,7 @@ static void netTask(void *) {
   WiFi.macAddress(mac);
   snprintf(apName, sizeof(apName), "%s%02X%02X", AP_SSID_PREFIX, mac[4], mac[5]);
 
-  WiFi.persistent(false);      // 凭据由我们自己的 NVS 管理，避免核心重复落盘
-  WiFi.setSleep(false);        // 时钟设备不缺电，关省电降低延迟抖动
-  WiFi.setAutoReconnect(true);
+  // WiFi 的 persistent/setSleep/setAutoReconnect 已在 begin() 里同步设置好（见那里注释）
 
   if (!cfg.ssid[0]) {
     enterPortal("无WiFi凭证");
@@ -127,6 +125,19 @@ static void netTask(void *) {
 }
 
 void begin() {
+  // ⚠️ 必须在这里同步初始化网络栈，不能挪到 net 任务里：
+  // 第一次 WiFi.mode() 会触发 wifiLowLevelInit() -> esp_netif_init() -> 启动 lwIP 的
+  // TCP/IP 线程（tcpip_init）。web 任务的 server.begin() 会开 socket ->
+  // netconn_apimsg -> tcpip_send_msg_wait_sem，如果此刻 TCP/IP 线程还没起来，
+  // lwIP 直接 assert（"tcpip_send_msg_wait_sem ... Invalid mbox"）→ panic 复位。
+  // net 任务和 web 任务优先级相同，谁先跑不确定，所以这里必须在建任务前做完。
+  ClockSettings cfg = settings_snapshot();
+
+  WiFi.persistent(false);   // 凭据由我们自己的 NVS 管理，避免核心重复落盘
+  WiFi.mode(cfg.ssid[0] ? WIFI_STA : WIFI_AP_STA);  // ← 这里会把 TCP/IP 线程拉起来
+  WiFi.setSleep(false);     // 时钟设备不缺电，关省电降低延迟抖动
+  WiFi.setAutoReconnect(true);
+
   xTaskCreate(netTask, "net", TASK_NET_STACK, nullptr, TASK_NET_PRIO, nullptr);
 }
 

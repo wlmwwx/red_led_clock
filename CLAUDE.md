@@ -39,17 +39,32 @@ ESP32-C3 + TM1629A 四位共阴 7 段红色 LED 时钟。Arduino-esp32 (Platform
 2. **设置**：`settings_snapshot()` 加锁拷贝出整个 `ClockSettings`；`settings_commit()` 加锁替换。
    **不要直接读写 `g_cfg`**（唯一例外：`display.cpp` 的 `ProbeBri` 分支直接读了 `g_cfg.brightness`，属已知特例）。
 
+⚠️ **启动顺序是硬约束**：`main.cpp` 里 `net_mgr::begin()` 必须排在 `web_app::begin()` 前面，
+且 `net_mgr::begin()` 内部**同步**调用 `WiFi.mode()`。原因：第一次 `WiFi.mode()` 会触发
+`wifiLowLevelInit()` → `esp_netif_init()` → 启动 lwIP 的 TCP/IP 线程；而 `web` 任务的
+`server.begin()` 要开 socket → `netconn_apimsg()` → `tcpip_send_msg_wait_sem()`。
+TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Invalid mbox`）→ panic 复位。
+两个任务优先级相同，谁先跑不确定，所以网络栈必须在建任务前就绪。
+
 `display.cpp` 有渲染去重：只有字形/冒号状态真变了才全量写 16 字节显存，亮度变化单独发一条 `setBrightness`。
 改渲染逻辑时注意 `lastFont`/`lastColon`/`lastValid`/`lastBri` 这几个影子变量——探测模式退出时必须重置 `lastValid`/`lastBri` 强制重画。
 
+另外 `clockStarted` 标志控制"是否渲染时钟"：开机阶段指示期间（收到 `GoClock` 之前）不渲染，
+屏幕保持干净，避免把开机闪烁误读成故障。
+
 ## 段码映射调试是本项目的核心工作流
 
-`include/segmap.h` 是**实机调试时唯一需要改的文件**，且当前内容是**占位猜测值**（文件内有显著标注），必须以实测替换。
+`include/segmap.h` 是**实机调试时唯一需要改的文件**。表里现在是 **2026-11-28 实测值**
+（用 `/probe` 页逐格点亮测出来的），换显示板才需要重测。
 
-- 显存模型：16 字节 × 8 位。驱动假设「addr = SEG1-16，bit = GRID1-8」——**这个假设即使错了也不用改驱动**，因为映射表项就是「显存里任意字节的任意位」。
+驱动原本假设「addr = SEG1-16，bit = GRID1-8」，**实测证明不成立**——本模块接线是交错的，
+一个 addr 里的段字母并不统一。但这不影响使用：映射表项就是「显存里任意字节的任意位」，
+驱动代码一行都不用改。
+
+- 显存模型：16 字节 × 8 位。本模块共用 29 格（28 段 + 秒点 1 格），闲置 addr1 bit7、
+  addr3 bit6/bit7；两个秒点内部并联，共用 addr1 bit6，故 `SEGMAP_COLON` 两项相同。
 - `SEGMAP[4][7]`：4 位数字 × 7 段（固定顺序 a b c d e f g，对应 `FONT7_DIGITS` 的 bit0-bit6）→ `(addr, mask)`。
   位 0 = 最左（小时十位），位 3 = 最右（分钟个位）。
-- `SEGMAP_COLON[2]`：两个秒点。硬件上若内部并联，两项填**同一个** `(addr, mask)` 即可。
 - 探测流程：设备上开 `/probe` 页 → 自动扫描逐个点亮 (addr 0-15 × bit 0-7)，记录「哪盏灯亮」→ 填表 → 重新编译烧录 → 回探测页用 `12:34` / `88:88` / `----` 三个图案验证 → 点「退出探测/恢复时钟」。
 - 探测页点亮的是**原始显存单元**（不经过映射表），测试图案才经过映射表——两者配合构成「从乱到对」的闭环。
 
@@ -65,8 +80,27 @@ ESP32-C3 + TM1629A 四位共阴 7 段红色 LED 时钟。Arduino-esp32 (Platform
 ## 容易踩的坑
 
 - **引脚**：C3 必须避开 GPIO6-11（内置 flash）、18/19（USB）、20/21（UART0 日志）。当前用 4/5/10。
-- **串口无日志**：C3 原生 USB CDC。板子若是 USB-UART 桥，需在 `build_flags` 加 `-DARDUINO_USB_CDC_ON_BOOT=0`。
-  `platformio.ini` 已设 `monitor_rts = 0` / `monitor_dtr = 0`，防止打开串口时误复位。
+- **串口无日志**：`Serial` = **UART0(GPIO20/21)**，经板载 CH343(USB-UART 桥) 出去，
+  设备节点是 `/dev/ttyACM*`。板级定义带 `-DARDUINO_USB_MODE=1`（原生 USB-Serial-JTAG
+  可用，名为 `USBSerial`），但**不要**加 `-DARDUINO_USB_CDC_ON_BOOT=1` —— 那会把 `Serial`
+  换成原生 USB 口，而这块板只有一个走 CH343 的 USB 口，结果 App 日志全都看不到。
+  IDF 的 panic 回溯走 `esp_rom_printf`，也在 UART0 上 → CH343 能直接看到回溯。
+  ⚠️ CH343 每次复位后 CDC 重新枚举，`ttyACM0/1` 会换；用 `/dev/serial/by-id/usb-1a86_USB_Single_Serial_*`。
+- **开机阶段指示**：`src/main.cpp` 的 setup() 里依次调 `display_stage(1/2/3)`，
+  屏幕全屏快闪 N 次表示"已走到第 N 步"（1=显示就绪 2=网络栈就绪 3=HTTP 就绪）。
+  无需串口即可定位开机卡点；闪的是原始显存单元，不依赖 segmap.h。
+  开关在 `include/config.h` 的 `BOOT_STAGE_INDICATOR`。
+- **变砖自救**：`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` 且分区表若无 `factory` 应用，
+  bootloader 把 app0 判 invalid 后就没有可启动的备份 → `esp_restart()` 无限重启，
+  **重刷救不回来**（otadata 旧状态还在），只能 `pio run -t erase`。
+  本项目用 `partitions.csv` 把 app0 改成 `factory` 来杜绝这一点（factory 永远 VALID、不参与回滚）。
+- **⚠️ bootloader 的 SPI 模式**：`platformio.ini` 里写死 `board_build.boot = dio`。
+  PlatformIO 按 board 的 `build.flash_mode` 选二阶 bootloader（`dio_*.elf` / `qio_*.elf`），
+  而本板 flash 芯片（0xC2/0x2016）只能用 DIO —— QIO bootloader 读不到 app，
+  会静默地 `esp_restart()` 无限重启，App 连一行日志都出不来。
+  板子用 `airm2m_core_esp32c3`（`build.flash_mode = dio`）。
+- **启动时 lwIP assert**（`tcpip_send_msg_wait_sem ... Invalid mbox`）：web 任务在 lwIP 的
+  TCP/IP 线程起来之前就 `server.begin()` 开 socket 了 —— 见上面"启动顺序是硬约束"。
 - **SNTP API**：`net_mgr.cpp` 用的是 IDF 4.4 版 `esp_sntp.h`（`esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL)`、`sntp_set_time_sync_notification_cb`）。
   换核心版本后 API 命名会变（3.x 把 `esp_sntp_*` 改成了 `esp_netif_sntp_*`，同步通知回调签名也变），以当版头文件为准。
 - **时区**：POSIX TZ 串（`CST-8` = UTC+8，注意符号方向与 POSIX 相反）。用 `setenv("TZ", ...)` + `tzset()` 设置，`localtime_r()` 读取。
@@ -83,9 +117,10 @@ ESP32-C3 + TM1629A 四位共阴 7 段红色 LED 时钟。Arduino-esp32 (Platform
 
 ```
 platformio.ini
+partitions.csv     自定义分区表（app0 = factory，防 OTA 回滚变砖）
 include/config.h    引脚、任务参数、热点名、版本号
 include/segmap.h    ★ 段码映射表（实机调试唯一要改的文件）
-src/main.cpp        setup(): settings_load → tm1629a::begin → display_init → web_app → net_mgr
+src/main.cpp        setup(): settings_load → tm1629a::begin → display_init → 阶段指示 → web_app → net_mgr
 src/settings.*      NVS 设置（snapshot/commit 互斥访问）
 src/tm1629a.*       三线 bit-bang 驱动
 src/display.*       逻辑帧缓冲 → 映射翻译 → 显存；UI 任务与命令队列

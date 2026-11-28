@@ -18,6 +18,12 @@ static bool probeMode = false;
 static uint32_t probeLastMs = 0;
 static const uint32_t PROBE_TIMEOUT_MS = 10UL * 60 * 1000;
 
+// --- 启动阶段指示：全屏快闪 N 次 = 已走到第 N 步 ---
+// stageDone 由 UI 任务写、调用方读，用于判断"第 n 步的闪烁是否已经闪完"。
+static volatile uint8_t stageDone = 0;
+// 收到 GoClock 之前不渲染时钟：开机阶段指示期间屏幕保持干净，避免误读成故障
+static bool clockStarted = false;
+
 // --- 时钟渲染去重：只有画面真变了才碰总线 ---
 static uint8_t lastFont[4];
 static bool lastColon = false;
@@ -133,6 +139,26 @@ static void handleCmd(const UiCmd &c) {
       probeMode = false;
       lastValid = false;   // 强制整屏重画
       lastBri = 0xFF;      // 强制重写亮度
+      if (clockStarted) renderClock();
+      break;
+    case UiCmdType::BootStage:
+      // 开机定位用：全屏快闪 c.d[0] 次。直接写原始显存单元，不经过映射表，
+      // 所以还没填 segmap.h 也能看出闪烁次数。
+      for (int i = 0; i < c.d[0]; i++) {
+        memset(shadow, 0xFF, sizeof(shadow));
+        flushRam();
+        vTaskDelay(pdMS_TO_TICKS(120));
+        memset(shadow, 0, sizeof(shadow));
+        flushRam();
+        vTaskDelay(pdMS_TO_TICKS(120));
+      }
+      if ((uint8_t)c.d[0] > stageDone) stageDone = (uint8_t)c.d[0];
+      lastValid = false;   // 闪完强制整屏重画
+      break;
+    case UiCmdType::GoClock:
+      clockStarted = true;
+      lastValid = false;   // 强制整屏重画
+      lastBri = 0xFF;      // 强制重写亮度
       renderClock();
       break;
   }
@@ -153,7 +179,7 @@ static void uiTask(void *) {
         lastValid = false;
         lastBri = 0xFF;
       }
-      if (!probeMode) renderClock();
+      if (!probeMode && clockStarted) renderClock();
     }
   }
 }
@@ -176,4 +202,32 @@ void display_init() {
 
 void display_push(const UiCmd &c) {
   xQueueSend(q, &c, 0);  // 探测命令丢了重发即可，不阻塞网页线程
+}
+
+// 推进到第 n 个启动阶段：全屏快闪 n 次，等闪完再返回。
+// 关掉指示（BOOT_STAGE_INDICATOR=0）后是空操作，不影响开机流程。
+void display_stage(uint8_t n) {
+#if BOOT_STAGE_INDICATOR
+  UiCmd c;
+  memset(&c, 0, sizeof(c));
+  c.type = UiCmdType::BootStage;
+  c.d[0] = (int8_t)n;
+  display_push(c);
+
+  // 等 UI 任务把这一阶段的闪烁做完；最多等 3 秒，UI 任务卡住也不阻塞开机
+  uint32_t t0 = millis();
+  while (stageDone < n) {
+    if (millis() - t0 > 3000) break;
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+#else
+  (void)n;
+#endif
+}
+
+void display_go_clock() {
+  UiCmd c;
+  memset(&c, 0, sizeof(c));
+  c.type = UiCmdType::GoClock;
+  display_push(c);
 }
