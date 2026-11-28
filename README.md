@@ -53,10 +53,48 @@ pio device monitor         # 串口日志
 
 不想开机闪灯：`include/config.h` 里把 `BOOT_STAGE_INDICATOR` 改成 0。
 
+## 固件升级（Web OTA）
+
+改完代码（比如调 `segmap.h`）不用再插 USB 烧录：设备开着 WiFi 时，直接在网页上传
+`firmware.bin` 即可。
+
+**操作**：设置页 → 「固件升级 →」→ 选 `.pio/build/red-led-clock/firmware.bin` → 开始升级。
+上传完设备自动重启到新固件。
+
+**原理**（`src/ota_mgr.cpp` + `src/web_app.cpp`）：
+
+- 分区表有三个 app 槽（见 `partitions.csv`）：
+  | 槽 | 类型 | 用途 |
+  |---|---|---|
+  | app0 | `factory` | 出厂固件，**永远保留**，兜底 |
+  | app1 | `ota_0` | OTA 目标槽 1 |
+  | app2 | `ota_1` | OTA 目标槽 2 |
+- 上传用内置 `WebServer` 的 multipart 流式接口（每 1436 字节回调一次），
+  写入交给 arduino-esp32 的 `Update` 类：它直接往目标槽写、逐扇区擦除，
+  并把镜像头的前 16 字节留到最后才写回 —— 写到一半的固件不会被 bootloader 认成可启动镜像。
+- 文件大小事先拿不到（multipart 的 `totalSize` 在开始时还是 0），所以用
+  `Update.begin(UPDATE_SIZE_UNKNOWN)`，收尾时由核心按实际写入长度校验镜像并切换启动分区。
+- 目标槽由 `esp_ota_get_next_update_partition()` 自动挑"当前没在跑的那个"，两个 OTA 槽轮着用。
+- 升级失败/固件起不来都不会变砖：app0 的 factory 固件始终在，且 bootloader 带
+  `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`，会回滚到上一个能启动的镜像。
+
+**USB 烧录和 Web OTA 的关系**（容易踩的坑）：
+
+IDF 的 otadata 分区是**追加写**的日志。PlatformIO 烧录时写的 boot_app0.bin 排在
+Web OTA 追加的条目**前面**，bootloader 取最后一条有效记录 —— 直接 `pio run -t upload`
+的话，设备会继续跑上次 OTA 写进去的旧固件，刚烧的 app0 不生效。
+
+所以 `scripts/after_upload.py` 在 USB 烧录**之后**清掉 otadata（8KB，NVS 不受影响），
+bootloader 没有启动分区记录就按约定启动 factory 应用，也就是刚烧进去的那份。
+设置页的「状态」里能看到当前跑在哪个槽（`app0` = 出厂固件，`app1`/`app2` = OTA 槽）。
+
+**已验证**：连续多次 Web OTA 均成功，升级后设备分别跑在 app1 / app2，
+app0 的出厂固件保持完好；USB 烧录后回到 app0。WiFi / NTP / Web 服务均正常。
+
 ## 变砖自救
 
 核心 sdkconfig 里 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`。如果分区表里没有
-`factory` 应用，一旦 bootloader 把 app0 判成 invalid/aborted 就没有可启动的备份
+`factory` 应用，一旦 bootloader 把所有 app 判成 invalid/aborted 就没有可启动的备份
 → bootloader 调 `esp_restart()` → 无限重启，而且**重新烧录救不回来**（otadata
 还是旧状态），只能整片擦除：
 
@@ -65,8 +103,9 @@ pio run -t erase      # 清掉 otadata 和 NVS
 pio run -t upload
 ```
 
-本项目用 `partitions.csv` 把 app0 改成了 `factory` 类型：factory 应用永远是
-VALID 状态、不参与回滚，因此永远有一个能启动的兜底，不会再变砖。
+本项目用 `partitions.csv` 把 app0 保留为 `factory` 类型：factory 应用永远是
+VALID 状态、不参与回滚，因此永远有一个能启动的兜底，不会再变砖；
+它同时也是 Web OTA 的兜底槽（升级永远不动它）。
 
 ## 段码映射调试 SOP（核心工作流）
 
@@ -124,7 +163,7 @@ web(3)        HTTP 服务（设置页/门户页/探测页/JSON API）
 
 ```
 platformio.ini
-partitions.csv     自定义分区表（app0 = factory，防 OTA 回滚变砖）
+partitions.csv     自定义分区表（factory + 两个 OTA 槽，防变砖、支持 Web OTA）
 include/config.h    引脚、任务参数、热点名等全局配置
 include/segmap.h    ★ 段码映射表（实机调试唯一要改的文件）
 src/main.cpp        初始化
@@ -132,6 +171,7 @@ src/settings.*      NVS 设置（snapshot/commit 互斥访问）
 src/tm1629a.*       三线 bit-bang 驱动（0x40/0x44 命令、0xC0 地址、0x8x 亮度）
 src/display.*       逻辑帧缓冲 → 映射翻译 → 显存；UI 任务与命令队列
 src/net_mgr.*       WiFi 状态机 / captive portal / SNTP
+src/ota_mgr.*       Web OTA 状态机（包装 arduino 的 Update 类）
 src/web_app.*       全部网页与 API（纯内联 HTML，离线可用）
 ```
 

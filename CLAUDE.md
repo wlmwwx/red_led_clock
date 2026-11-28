@@ -68,6 +68,26 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
 - 探测流程：设备上开 `/probe` 页 → 自动扫描逐个点亮 (addr 0-15 × bit 0-7)，记录「哪盏灯亮」→ 填表 → 重新编译烧录 → 回探测页用 `12:34` / `88:88` / `----` 三个图案验证 → 点「退出探测/恢复时钟」。
 - 探测页点亮的是**原始显存单元**（不经过映射表），测试图案才经过映射表——两者配合构成「从乱到对」的闭环。
 
+## Web OTA（`src/ota_mgr.*` + `src/web_app.cpp`）
+
+设置页 →「固件升级 →」→ 上传 `firmware.bin` → 设备重启到新固件。
+
+- 分区表三个 app 槽（`partitions.csv`）：`app0=factory`（出厂固件，永远保留，兜底）、
+  `app1=ota_0`、`app2=ota_1`。目标槽由 `esp_ota_get_next_update_partition()` 自动挑
+  "当前没在跑的那个"，两个 OTA 槽轮着用。
+- 上传走内置 `WebServer` 的 multipart 流式接口（`server.on(uri, method, fn, ufn)` 四参重载），
+  每 1436 字节回调一次 `server.upload()`。**`totalSize` 在 `UPLOAD_FILE_START` 时是 0**
+  （那是"已收字节数"），所以用 `Update.begin(UPDATE_SIZE_UNKNOWN)`，收尾时核心按实际写入长度校验镜像。
+- 写入交给 arduino-esp32 的 `Update` 类（**不是** IDF 的 `esp_ota_begin`）：它自己往分区写、
+  逐扇区擦除，并把镜像头前 16 字节留到最后才写回，半截固件不会被当成可启动镜像。
+- `Update.end(true)` 内部会校验镜像并 `esp_ota_set_boot_partition()` 切换启动分区。
+- **不要**把 OTA 目标写成 app0（factory）：那是兜底槽，写坏了就失去回退能力。
+- ⚠️ **otadata 是追加写的日志**：PlatformIO 烧录时写的 boot_app0.bin 排在 Web OTA
+  追加的条目**前面**，bootloader 取最后一条有效记录 → 直接 `pio run -t upload` 的话
+  设备会继续跑上次 OTA 的旧固件。`scripts/after_upload.py` 在烧录后清掉 otadata
+  （8KB，NVS 不受影响），让 bootloader 按约定启动 factory 应用（= 刚烧的 app0）。
+  `/api/status` 的 `slot` 字段能看出当前跑在哪个槽。
+
 ## TM1629A 协议要点（`src/tm1629a.cpp`）
 
 - 三线 bit-bang：STB 帧同步，CLK 上升沿采样，**LSB first**；命令之间 STB 必须回高。
@@ -91,9 +111,10 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
   无需串口即可定位开机卡点；闪的是原始显存单元，不依赖 segmap.h。
   开关在 `include/config.h` 的 `BOOT_STAGE_INDICATOR`。
 - **变砖自救**：`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` 且分区表若无 `factory` 应用，
-  bootloader 把 app0 判 invalid 后就没有可启动的备份 → `esp_restart()` 无限重启，
+  bootloader 把所有 app 判 invalid 后就没有可启动的备份 → `esp_restart()` 无限重启，
   **重刷救不回来**（otadata 旧状态还在），只能 `pio run -t erase`。
-  本项目用 `partitions.csv` 把 app0 改成 `factory` 来杜绝这一点（factory 永远 VALID、不参与回滚）。
+  本项目用 `partitions.csv` 保留 app0 为 `factory` 来杜绝这一点
+  （factory 永远 VALID、不参与回滚，也是 Web OTA 的兜底槽）。
 - **⚠️ bootloader 的 SPI 模式**：`platformio.ini` 里写死 `board_build.boot = dio`。
   PlatformIO 按 board 的 `build.flash_mode` 选二阶 bootloader（`dio_*.elf` / `qio_*.elf`），
   而本板 flash 芯片（0xC2/0x2016）只能用 DIO —— QIO bootloader 读不到 app，
@@ -117,13 +138,16 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
 
 ```
 platformio.ini
-partitions.csv     自定义分区表（app0 = factory，防 OTA 回滚变砖）
+partitions.csv     自定义分区表（factory + 两个 OTA 槽，防变砖、支持 Web OTA）
+scripts/
+  after_upload.py  USB 烧录后清 otadata，保证启动 factory 槽
 include/config.h    引脚、任务参数、热点名、版本号
 include/segmap.h    ★ 段码映射表（实机调试唯一要改的文件）
-src/main.cpp        setup(): settings_load → tm1629a::begin → display_init → 阶段指示 → web_app → net_mgr
+src/main.cpp        setup(): settings_load → tm1629a::begin → display_init → 阶段指示 → net_mgr → web_app
 src/settings.*      NVS 设置（snapshot/commit 互斥访问）
 src/tm1629a.*       三线 bit-bang 驱动
 src/display.*       逻辑帧缓冲 → 映射翻译 → 显存；UI 任务与命令队列
 src/net_mgr.*       WiFi 状态机 / captive portal / SNTP
+src/ota_mgr.*       Web OTA 状态机（包装 arduino 的 Update 类）
 src/web_app.*       全部网页与 API
 ```

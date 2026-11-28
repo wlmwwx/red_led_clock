@@ -1,12 +1,14 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <esp_ota_ops.h>
 #include <time.h>
 #include "web_app.h"
 #include "config.h"
 #include "settings.h"
 #include "net_mgr.h"
 #include "display.h"
+#include "ota_mgr.h"
 
 namespace web_app {
 
@@ -89,6 +91,7 @@ button.gray{background:#555}
 <button class="gray" onclick="api('reboot')">重启设备</button>
 <button onclick="wipe()">恢复出厂</button>
 <a href="/probe"><button class="gray">段码探测 →</button></a>
+<a href="/ota"><button class="gray">固件升级 →</button></a>
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -99,7 +102,7 @@ async function load(){
     `模式: ${s.mode==='portal'?'配网热点 '+s.ap:'WiFi客户端'}   IP: ${s.ip}\n`+
     `SSID: ${s.ssid||'—'}   信号: ${s.rssi}dBm   时间: ${s.now}\n`+
     `NTP: ${s.sync?'已同步':'未同步'}   上次校准: ${s.lastSync||'—'}\n`+
-    `运行: ${s.up}s   空闲内存: ${s.heap}B`;
+    `固件槽: ${s.slot||'?'}   运行: ${s.up}s   空闲内存: ${s.heap}B`;
   $('bri').value=s.bri; $('blink').checked=s.blink; $('f24').checked=s.f24; $('blank').checked=s.blank;
   $('dimEn').checked=s.dimEn; $('dimS').value=s.dimS; $('dimE').value=s.dimE; $('dimLv').value=s.dimLv;
   const matched=[...$('tzSel').options].some(o=>o.value===s.tz);
@@ -266,6 +269,79 @@ function briRestore(){post('bri',{restore:1});}
 </body></html>
 )HTML";
 
+// ---- 固件升级页（Web OTA）----
+static const char PAGE_OTA[] = R"HTML(
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>红灯钟 · 固件升级</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:14px;background:#151515;color:#eee}
+h1{font-size:1.25em}
+p.hint{font-size:.85em;color:#999;line-height:1.7}
+fieldset{border:1px solid #444;border-radius:10px;margin:12px 0;padding:10px 14px}
+legend{color:#f66;font-weight:600;padding:0 6px}
+input[type=file]{width:100%;box-sizing:border-box;background:#222;color:#eee;padding:8px;border:1px solid #444;border-radius:6px}
+button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0}
+button.gray{background:#555}
+#bar{height:16px;background:#222;border:1px solid #444;border-radius:8px;overflow:hidden;margin-top:12px}
+#fill{height:100%;width:0;background:#c0392b;transition:width .2s}
+#msg{font-size:.9em;color:#999;margin-top:10px;white-space:pre-wrap}
+#msg.err{color:#e74c3c}
+#msg.ok{color:#2ecc71}
+</style>
+</head>
+<body>
+<h1>🔄 固件升级</h1>
+<p class="hint">
+上传编译产物 <b>firmware.bin</b>（<code>.pio/build/red-led-clock/firmware.bin</code>）。<br>
+固件会写进另一个 app 分区，写完校验通过后设备自动重启到新固件。<br>
+当前固件所在的分区始终保留，升级失败也不会变砖，可以放心试。
+</p>
+<fieldset><legend>选择固件</legend>
+  <input type="file" id="f" accept=".bin">
+  <button onclick="go()">开始升级</button>
+  <button class="gray" onclick="location.href='/'">返回设置</button>
+</fieldset>
+<div id="bar"><div id="fill"></div></div>
+<div id="msg"></div>
+<script>
+const $=id=>document.getElementById(id);
+function msg(t,c){const m=$('msg');m.textContent=t;m.className=c||'';}
+async function go(){
+  const f=$('f').files[0];
+  if(!f){msg('请先选择 firmware.bin');return;}
+  msg('准备中…');
+  $('fill').style.width='0%';
+  const fd=new FormData();
+  fd.append('firmware',f,f.name);
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/ota');
+  xhr.upload.onprogress=e=>{
+    if(!e.lengthComputable)return;
+    const p=Math.round(e.loaded/e.total*100);
+    $('fill').style.width=p+'%';
+    msg('上传中 '+p+'%  ('+Math.round(e.loaded/1024)+' KB)');
+  };
+  xhr.onload=()=>{
+    let r={};try{r=JSON.parse(xhr.responseText);}catch(e){}
+    if(r.ok){
+      $('fill').style.width='100%';
+      msg('升级成功，设备正在重启…','ok');
+    }else{
+      msg('升级失败: '+(r.msg||xhr.status),'err');
+    }
+  };
+  xhr.onerror=()=>msg('上传出错，请检查网络','err');
+  xhr.send(fd);
+}
+</script>
+</body>
+</html>
+)HTML";
+
 // ============================================================
 // 工具
 // ============================================================
@@ -403,6 +479,10 @@ static void hStatus() {
   bool portal = net_mgr::inPortal();
   bool wifiUp = !portal && WiFi.status() == WL_CONNECTED;
 
+  // 当前运行在哪个 app 槽（app0=factory 出厂固件 / app1,app2=OTA 槽）
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  const char *slot = running ? running->label : "?";
+
   char ip[16];
   strlcpy(ip, portal ? WiFi.softAPIP().toString().c_str()
                      : (WiFi.localIP().toString().c_str()),
@@ -429,17 +509,17 @@ static void hStatus() {
     }
   }
 
-  char js[768];
+  char js[1024];   // 加字段时同步调大，否则 snprintf 会截断 JSON
   snprintf(js, sizeof(js),
     "{\"mode\":\"%s\",\"ap\":\"%s\",\"ip\":\"%s\",\"wifi\":%d,\"ssid\":\"%s\",\"rssi\":%d,"
-    "\"now\":\"%s\",\"sync\":%d,\"lastSync\":\"%s\",\"up\":%lu,\"heap\":%u,"
+    "\"now\":\"%s\",\"sync\":%d,\"lastSync\":\"%s\",\"up\":%lu,\"heap\":%u,\"slot\":\"%s\","
     "\"bri\":%d,\"blink\":%d,\"f24\":%d,\"blank\":%d,"
     "\"dimEn\":%d,\"dimS\":\"%s\",\"dimE\":\"%s\",\"dimLv\":%d,"
     "\"tz\":\"%s\",\"ntp1\":\"%s\",\"ntp2\":\"%s\"}",
     portal ? "portal" : "sta", apEsc, ip, wifiUp ? 1 : 0, ssidEsc,
     wifiUp ? WiFi.RSSI() : 0,
     nowS, net_mgr::timeValid() ? 1 : 0, syncS,
-    (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(),
+    (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), slot,
     cfg.brightness, cfg.blink ? 1 : 0, cfg.fmt24 ? 1 : 0, cfg.blankLead ? 1 : 0,
     cfg.dimEnable ? 1 : 0, cfg.dimStart, cfg.dimEnd, cfg.dimLevel,
     tzEsc, n1Esc, n2Esc);
@@ -455,9 +535,49 @@ static void h404() {
   }
 }
 
+// --- Web OTA ---
+// 上传处理：内置 WebServer 的 multipart 是流式的，每凑够 1436 字节回调一次。
+// 注意 totalSize 在 START 时是 0（那是"已收字节数"），所以开始时用
+// UPDATE_SIZE_UNKNOWN，收尾时由核心按实际写入长度校验镜像。
+static void hOtaUpload() {
+  HTTPUpload &up = server.upload();
+  switch (up.status) {
+    case UPLOAD_FILE_START:
+      Serial.printf("[ota] 开始接收固件: %s\n", up.filename.c_str());
+      ota_mgr::start();
+      break;
+    case UPLOAD_FILE_WRITE:
+      if (!ota_mgr::write(up.buf, up.currentSize)) {
+        Serial.printf("[ota] 写入中断: %s\n", ota_mgr::error());
+      }
+      break;
+    case UPLOAD_FILE_END:
+      if (ota_mgr::state() == ota_mgr::WRITING) ota_mgr::finish();
+      break;
+  }
+}
+
+// POST 收尾：上传体已处理完，这里回结果
+static void hOtaDone() {
+  bool ok = (ota_mgr::state() == ota_mgr::DONE);
+  if (ok) {
+    Serial.printf("[ota] 固件写入完成，切换启动分区并重启\n");
+    restartAtMs = millis() + 1500;   // 先把响应送出去，再重启
+    server.send(200, "application/json", "{\"ok\":true,\"msg\":\"升级成功，正在重启\"}");
+  } else {
+    const char *e = ota_mgr::error();
+    String msg = (e && *e) ? e : "未知错误";
+    Serial.printf("[ota] 升级失败: %s\n", msg.c_str());
+    server.send(200, "application/json",
+                String("{\"ok\":false,\"msg\":\"") + msg + "\"}");
+  }
+}
+
 static void webTask(void *) {
   server.on("/", HTTP_GET, hRoot);
   server.on("/probe", HTTP_GET, []() { server.send(200, "text/html", PAGE_PROBE); });
+  server.on("/ota", HTTP_GET, []() { server.send(200, "text/html", PAGE_OTA); });
+  server.on("/api/ota", HTTP_POST, hOtaDone, hOtaUpload);
   server.on("/api/status", HTTP_GET, hStatus);
   server.on("/api/save", HTTP_POST, hSave);
   server.on("/api/savewifi", HTTP_POST, hSaveWifi);

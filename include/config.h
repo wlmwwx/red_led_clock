@@ -12,7 +12,7 @@
 
 #define AP_SSID_PREFIX  "RedLedClock-"   // 配网热点名，后接 MAC 末 4 位
 #define HOSTNAME        "redclock"       // mDNS: http://redclock.local
-#define FIRMWARE_VER    "0.1.0"
+#define FIRMWARE_VER    "0.2.0"
 
 // NTP 时间有效性判定阈值（晚于此时间点即认为已校准）
 #define TIME_VALID_EPOCH 1700000000ULL   // 2023-11-14

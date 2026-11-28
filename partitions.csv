@@ -1,19 +1,25 @@
 # 分区表 —— 4MB flash
 #
-# 与框架自带 default.csv 的唯一区别：app0 的 SubType 从 ota_0 改成 factory。
+# 三个 app 槽：
+#   app0 = factory  出厂固件（当前烧录的固件），永远可启动 → 兜底，不会变砖
+#   app1 = ota_0    Web OTA 的第 1 个目标槽
+#   app2 = ota_1    Web OTA 的第 2 个目标槽
 #
-# 为什么要改：核心 sdkconfig 里 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y，
-# 而 default.csv 的两个 app 都是 ota_0/ota_1，没有 factory 应用。一旦 bootloader
-# 把 app0 判为 invalid/aborted，就没有可启动的备份 → bootloader 调 esp_restart()
-# → 无限重启，而且重新烧录救不回来（otadata 还在），只能整片 erase。
-# factory 类型的应用永远处于 VALID 状态、且不参与回滚 → 永远有一个能启动的兜底。
+# 两个 OTA 槽轮流用（esp_ota_get_next_update_partition 会挑"当前没在跑的那个"），
+# 加上 factory 兜底：即使两个 OTA 槽都写坏了，出厂固件仍然能启动。
 #
-# app1 保留 ota_1，将来要做 OTA 时直接用。
+# 为什么需要 factory：核心 sdkconfig 里 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y，
+# 没有 factory 应用时，一旦 bootloader 把两个 ota 槽都判为 invalid/aborted，
+# 就没有任何可启动的备份 → bootloader 调 esp_restart() → 无限重启，
+# 而且重新烧录救不回来（otadata 还是旧状态），只能整片 erase。
+#
+# 各槽 1280K：当前固件约 850KB，余量充足。spiffs 目前没用到，留着以后用。
 #
 # Name,   Type, SubType, Offset,  Size, Flags
 nvs,      data, nvs,     0x9000,  0x5000,
 otadata,  data, ota,     0xe000,  0x2000,
 app0,     app,  factory, 0x10000, 0x140000,
-app1,     app,  ota_1,   0x150000,0x140000,
-spiffs,   data, spiffs,  0x290000,0x160000,
+app1,     app,  ota_0,   0x150000,0x140000,
+app2,     app,  ota_1,   0x290000,0x140000,
+spiffs,   data, spiffs,  0x3d0000,0x20000,
 coredump, data, coredump,0x3f0000,0x10000,
