@@ -1,15 +1,21 @@
 #include <Arduino.h>
+#include <Preferences.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include <time.h>
 #include "alarm_mgr.h"
 #include "config.h"
-#include "settings.h"
 
+// 闹铃的存储：独立 NVS 命名空间 "ralarm"，键 "alarms"。
+// 故意不放在 ClockSettings 里——设置页和闹铃页各保存各的，互不牵连。
 namespace alarm_mgr {
 
+static const char *NVS_NS  = "ralarm";
+static const char *NVS_KEY = "alarms";
+
 static SemaphoreHandle_t lock = nullptr;
+static AlarmList g_list;              // 内存副本：唯一的读来源
 
 static volatile bool     ringing     = false;
 static volatile int      ringIdx     = -1;   // 正在响的闹铃序号；-2 = 试听
@@ -20,6 +26,66 @@ static uint16_t          ringDurSec  = ALARM_DEFAULT_DURATION;
 static uint64_t lastFireMin = 0;
 static uint8_t  lastFireIdx = 0xFF;
 
+// --- NVS 编解码 ---
+// 存成一条紧凑字符串："启用,时,分,秒,星期掩码;..."
+// 例："1,7,30,60,127;0,22,0,120,0"
+static void encode(const AlarmList &l, char *dst, size_t n) {
+  dst[0] = 0;
+  size_t j = 0;
+  for (uint8_t i = 0; i < l.count && i < MAX_ALARMS; i++) {
+    const Alarm &a = l.items[i];
+    int k = snprintf(dst + j, n - j, "%s%d,%u,%u,%u,%u", i ? ";" : "",
+                     a.enabled ? 1 : 0, (unsigned)a.hour, (unsigned)a.minute,
+                     (unsigned)a.duration, (unsigned)a.days);
+    if (k < 0 || (size_t)k >= n - j) break;   // 放不下就截断，不越界
+    j += (size_t)k;
+  }
+}
+
+static void decode(const char *s, AlarmList &l) {
+  l.count = 0;
+  if (!s || !*s) return;
+  char buf[320];
+  strlcpy(buf, s, sizeof(buf));
+  char *p = buf;
+  while (p && *p && l.count < MAX_ALARMS) {
+    char *semi = strchr(p, ';');
+    if (semi) *semi = 0;
+    int en = 0, h = 0, m = 0, d = 0, w = 0;
+    if (sscanf(p, "%d,%d,%d,%d,%d", &en, &h, &m, &d, &w) == 5) {
+      Alarm &a = l.items[l.count++];
+      a.enabled  = en != 0;
+      a.hour     = (uint8_t)constrain(h, 0, 23);
+      a.minute   = (uint8_t)constrain(m, 0, 59);
+      a.duration = (uint16_t)constrain(d, 1, ALARM_MAX_DURATION);
+      a.days     = (uint8_t)constrain(w, 0, 127);
+    }
+    p = semi ? semi + 1 : nullptr;
+  }
+}
+
+static void loadFromNvs() {
+  Preferences p;
+  char buf[320] = {0};
+  if (p.begin(NVS_NS, false)) {
+    if (p.isKey(NVS_KEY)) {
+      String s = p.getString(NVS_KEY, "");
+      strlcpy(buf, s.c_str(), sizeof(buf));
+    }
+    p.end();
+  }
+  decode(buf, g_list);
+}
+
+static void saveToNvs(const char *buf) {
+  Preferences p;
+  if (p.begin(NVS_NS, false)) {
+    p.putString(NVS_KEY, buf);
+    p.end();
+  }
+}
+
+// --- 蜂鸣器 ---
 static void buzzerRaw(bool on) {
 #if BUZZER_PWM
   // 无源蜂鸣器：LEDC 输出方波。有源蜂鸣器保持 BUZZER_PWM=0（直接电平控制）。
@@ -41,6 +107,7 @@ static void alarmTask(void *);
 
 void begin() {
   lock = xSemaphoreCreateMutex();
+  loadFromNvs();
   pinMode(PIN_BUZZER, OUTPUT);
 #if BUZZER_PWM
   ledcSetup(BUZZER_CH, BUZZER_FREQ, 10);
@@ -49,6 +116,7 @@ void begin() {
 #else
   buzzerRaw(false);
 #endif
+  Serial.printf("[alarm] 已加载 %u 组闹铃\n", g_list.count);
   xTaskCreate(alarmTask, "alarm", TASK_ALARM_STACK, nullptr, TASK_ALARM_PRIO, nullptr);
 }
 
@@ -81,14 +149,37 @@ uint32_t remainSec() {
   return (ringDurSec > used) ? (ringDurSec - used) : 0;
 }
 
+AlarmList list() {
+  AlarmList l;
+  if (!lock) { l.count = 0; return l; }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  l = g_list;
+  xSemaphoreGive(lock);
+  return l;
+}
+
+void save(const AlarmList &l) {
+  if (!lock) return;
+  char buf[320];
+  xSemaphoreTake(lock, portMAX_DELAY);
+  g_list = l;
+  if (g_list.count > MAX_ALARMS) g_list.count = MAX_ALARMS;
+  encode(g_list, buf, sizeof(buf));   // 编码在锁内做，落盘在锁外
+  xSemaphoreGive(lock);
+  saveToNvs(buf);
+  Serial.printf("[alarm] 已保存 %u 组闹铃\n", g_list.count);
+}
+
+void clear() {
+  AlarmList l{};
+  l.count = 0;
+  save(l);
+}
+
 // --- 定时检查 ---
 // 由 alarm 任务每 200ms 调一次。
 static void tick() {
   if (!lock) return;
-
-  // 设置快照在锁外取：settings_commit() 自己会拿 settings 锁，
-  // 如果这里拿着 alarm 锁再去拿 settings 锁，就和网页线程形成锁顺序反转的风险。
-  ClockSettings cfg = settings_snapshot();
 
   time_t t = time(nullptr);
   bool haveTime = (t > (time_t)TIME_VALID_EPOCH);
@@ -107,13 +198,13 @@ static void tick() {
   //    注意这里只看"这一组还在不在"，不看 enabled —— 一次性闹铃是响完才关闭的，
   //    如果这里看 enabled，它会在触发瞬间就被判成"不存在"而秒停。
   if (ringing) {
-    bool still = (ringIdx == -2) || (ringIdx >= 0 && ringIdx < cfg.alarmCount);
+    bool still = (ringIdx == -2) || (ringIdx >= 0 && ringIdx < g_list.count);
     uint32_t elapsed = millis() - ringStartMs;
     if (!still || elapsed >= (uint32_t)ringDurSec * 1000UL) {
       int doneIdx = ringIdx;
       stopLocked();
-      // "只响一次"的闹铃：响完自动关闭（下一轮 tick 才落盘）
-      if (doneIdx >= 0 && doneIdx < cfg.alarmCount && cfg.alarms[doneIdx].days == 0) {
+      // "只响一次"的闹铃：响完自动关闭
+      if (doneIdx >= 0 && doneIdx < g_list.count && g_list.items[doneIdx].days == 0) {
         oneShotDone = doneIdx;
       }
     }
@@ -121,8 +212,8 @@ static void tick() {
 
   // 2) 到点了？逐组检查
   if (haveTime && !ringing) {
-    for (uint8_t i = 0; i < cfg.alarmCount && i < MAX_ALARMS; i++) {
-      const Alarm &a = cfg.alarms[i];
+    for (uint8_t i = 0; i < g_list.count && i < MAX_ALARMS; i++) {
+      const Alarm &a = g_list.items[i];
       if (!a.enabled) continue;
       if (a.hour != lt.tm_hour || a.minute != lt.tm_min) continue;
       // days = 0 → 只在当天响一次（不按星期过滤）
@@ -143,18 +234,18 @@ static void tick() {
     ringDurSec = fireDur;
     buzzerRaw(true);
     Serial.printf("[alarm] 闹铃 #%d 触发: %02u:%02u 持续 %us\n",
-                  fireIdx, cfg.alarms[fireIdx].hour, cfg.alarms[fireIdx].minute,
+                  fireIdx, g_list.items[fireIdx].hour, g_list.items[fireIdx].minute,
                   (unsigned)ringDurSec);
   }
 
   xSemaphoreGive(lock);
 
-  // 3) "只响一次"的闹铃响完后自动关闭（落盘在锁外，避免和 settings 锁嵌套）
+  // 3) "只响一次"的闹铃响完后自动关闭
   if (oneShotDone >= 0) {
-    ClockSettings c2 = settings_snapshot();
-    if (oneShotDone < c2.alarmCount && c2.alarms[oneShotDone].enabled) {
-      c2.alarms[oneShotDone].enabled = false;
-      settings_commit(c2);
+    AlarmList l = list();
+    if (oneShotDone < l.count && l.items[oneShotDone].enabled) {
+      l.items[oneShotDone].enabled = false;
+      save(l);
       Serial.printf("[alarm] 一次性闹铃 #%d 已自动关闭\n", oneShotDone);
     }
   }

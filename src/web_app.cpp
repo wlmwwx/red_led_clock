@@ -454,18 +454,27 @@ document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.c
 document.addEventListener('pointerup',unpress,true);document.addEventListener('pointercancel',unpress,true);
 function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3000);}
 const pad=n=>(n<10?'0':'')+n;
+// a = 服务器返回的一组闹铃：{e:启用, h:时, m:分, d:秒, w:星期掩码}
+// 注意：字段名必须和 /api/alarms 的返回一致，写错的话页面永远显示默认值，
+// 再一保存就把原来设的闹铃覆盖掉了。
 function addRow(a){
-  a=a||{enabled:0,hour:7,minute:0,duration:60,days:127};
+  const v={
+    enabled:a&&a.e!==undefined?a.e:0,
+    hour:   a&&a.h!==undefined?a.h:7,
+    minute: a&&a.m!==undefined?a.m:0,
+    duration:a&&a.d!==undefined?a.d:60,
+    days:   a&&a.w!==undefined?a.w:127
+  };
   const d=document.createElement('div'); d.className='arow';
   d.innerHTML=
     '<div class="r1">'+
-      '<label class="en"><input type="checkbox" class="a_en" '+(a.enabled?'checked':'')+'> 启用</label>'+
-      '<input type="time" class="a_tm" value="'+pad(a.hour)+':'+pad(a.minute)+'">'+
-      '<input type="number" class="a_dur" min="1" max="600" step="5" value="'+a.duration+'" style="width:82px"> 秒'+
+      '<label class="en"><input type="checkbox" class="a_en" '+(v.enabled?'checked':'')+'> 启用</label>'+
+      '<input type="time" class="a_tm" value="'+pad(v.hour)+':'+pad(v.minute)+'">'+
+      '<input type="number" class="a_dur" min="1" max="600" step="5" value="'+v.duration+'" style="width:82px"> 秒'+
       '<button class="gray del">删除</button>'+
     '</div>'+
     '<div class="days">重复：'+DAYS.map((x,i)=>
-      '<label><input type="checkbox" class="a_d" data-b="'+i+'" '+((a.days>>i&1)?'checked':'')+'>'+x+'</label>').join('')+
+      '<label><input type="checkbox" class="a_d" data-b="'+i+'" '+((v.days>>i&1)?'checked':'')+'>'+x+'</label>').join('')+
     '</div>';
   d.querySelector('.del').onclick=()=>d.remove();
   $('list').appendChild(d);
@@ -692,7 +701,8 @@ static void hStatus() {
     cfg.brightness, cfg.blink ? 1 : 0, cfg.fmt24 ? 1 : 0, cfg.blankLead ? 1 : 0,
     cfg.dimEnable ? 1 : 0, cfg.dimStart, cfg.dimEnd, cfg.dimLevel,
     tzEsc, n1Esc, n2Esc,
-    alarm_mgr::isRinging() ? 1 : 0, (unsigned long)alarm_mgr::remainSec(), cfg.alarmCount);
+    alarm_mgr::isRinging() ? 1 : 0, (unsigned long)alarm_mgr::remainSec(),
+    (unsigned)alarm_mgr::list().count);
   server.send(200, "application/json", js);
 }
 
@@ -759,10 +769,10 @@ static void hRollback() {
 // --- 闹铃 ---
 // GET: 返回所有闹铃组 [{"e":启用,"h":时,"m":分,"d":秒,"w":星期掩码}, ...]
 static void hAlarmsGet() {
-  ClockSettings cfg = settings_snapshot();
+  AlarmList l = alarm_mgr::list();
   String out = "[";
-  for (uint8_t i = 0; i < cfg.alarmCount && i < MAX_ALARMS; i++) {
-    const Alarm &a = cfg.alarms[i];
+  for (uint8_t i = 0; i < l.count && i < MAX_ALARMS; i++) {
+    const Alarm &a = l.items[i];
     if (i) out += ",";
     out += "{\"e\":";
     out += a.enabled ? 1 : 0;
@@ -786,15 +796,15 @@ static void hAlarmsSave() {
   char buf[400];
   strlcpy(buf, s.c_str(), sizeof(buf));
 
-  ClockSettings cfg = settings_snapshot();
-  cfg.alarmCount = 0;
+  AlarmList l;
+  l.count = 0;
   char *p = buf;
-  while (p && *p && cfg.alarmCount < MAX_ALARMS) {
+  while (p && *p && l.count < MAX_ALARMS) {
     char *semi = strchr(p, ';');
     if (semi) *semi = 0;
     int e = 0, h = 0, m = 0, d = 0, w = 0;
     if (sscanf(p, "%d,%d,%d,%d,%d", &e, &h, &m, &d, &w) == 5) {
-      Alarm &a = cfg.alarms[cfg.alarmCount++];
+      Alarm &a = l.items[l.count++];
       a.enabled  = e != 0;
       a.hour     = (uint8_t)constrain(h, 0, 23);
       a.minute   = (uint8_t)constrain(m, 0, 59);
@@ -803,11 +813,10 @@ static void hAlarmsSave() {
     }
     p = semi ? semi + 1 : nullptr;
   }
-  settings_commit(cfg);
-  Serial.printf("[alarm] 已保存 %u 组闹铃\n", cfg.alarmCount);
+  alarm_mgr::save(l);
   // 正在响的那一组被取消勾选或删掉了 → 立刻停
   int ri = alarm_mgr::ringingIndex();
-  if (ri >= 0 && (ri >= cfg.alarmCount || !cfg.alarms[ri].enabled)) alarm_mgr::stop();
+  if (ri >= 0 && (ri >= l.count || !l.items[ri].enabled)) alarm_mgr::stop();
   ok();
 }
 
@@ -845,6 +854,7 @@ static void webTask(void *) {
   });
   server.on("/api/factory", HTTP_POST, []() {
     settings_clearAll();
+    alarm_mgr::clear();   // 闹铃在独立的 NVS 命名空间里，要单独清
     restartAtMs = millis() + 1500;
     ok();
   });

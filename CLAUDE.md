@@ -79,7 +79,9 @@ curl -X POST -d "alarms=1,7,30,60,127" http://<IP>/api/alarms
    `shadow[16]` 显存影子是唯一写入方，只属于 `ui` 任务，所以显存访问天然无锁。
 2. **设置**：`settings_snapshot()` 加锁拷贝出整个 `ClockSettings`；`settings_commit()` 加锁替换。
    **不要直接读写 `g_cfg`**（唯一例外：`display.cpp` 的 `ProbeBri` 分支直接读了 `g_cfg.brightness`，属已知特例）。
-3. **闹铃状态**：`alarm_mgr::isRinging()` 读一个 `volatile bool`，谁都能读，不用加锁。
+   闹铃不在这个结构体里（见下面"闹铃"一节）。
+3. **闹铃**：`alarm_mgr::list()` 返回闹铃列表的副本（模块内部有锁），
+   `alarm_mgr::save(l)` 落盘；`alarm_mgr::isRinging()` 读一个 `volatile bool`，谁都能读。
 
 ⚠️ **启动顺序是硬约束**：`main.cpp` 里 `net_mgr::begin()` 必须排在 `web_app::begin()` 前面，
 且 `net_mgr::begin()` 内部**同步**调用 `WiFi.mode()`。原因：第一次 `WiFi.mode()` 会触发
@@ -137,23 +139,30 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
 ## 闹铃（`src/alarm_mgr.*` + `src/web_app.cpp`）
 
 设置页 →「闹铃设置 →」→ `/alarm` 页。最多 8 组（`MAX_ALARMS`），NVS 里存成一条紧凑字符串
-（键 `alarms`）：`启用,时,分,秒,星期掩码;...`，星期掩码 bit0=周日 … bit6=周六，
-`0` = 只在当天响一次。
+（**独立命名空间 `ralarm`**，键 `alarms`）：`启用,时,分,秒,星期掩码;...`，星期掩码 bit0=周日 …
+bit6=周六，`0` = 只在当天响一次。
 
 - 独立 `alarm` 任务每 200ms 查一次时间，到点就把蜂鸣器（GPIO3）拉起、记开始时刻，
   时间到自动停。响铃状态是一个 `volatile` 标志，显示层据此决定要不要整屏闪烁。
 - `alarm_mgr::test(2)` 是"试听"，用 `ringIdx == -2` 表示，它不属于任何已保存的闹铃组。
 - **一次性闹铃（掩码=0）是"响完才自动关闭"**，不是在触发瞬间关闭。触发瞬间就关的话，
   `tick()` 里的"这一组还在吗"判断会立刻为假 → 响了 0.2 秒就被停掉（踩过这个坑）。
-- `tick()` 里判断"这一组还在吗"只看 `ringIdx < cfg.alarmCount`（有没有被删掉），
+- `tick()` 里判断"这一组还在吗"只看 `ringIdx < g_list.count`（有没有被删掉），
   **不看 `enabled`**——否则和上面的自动关闭打架。用户在网页上取消勾选「启用」时，
   由 `hAlarmsSave()` 显式调 `alarm_mgr::stop()` 停铃。
-- ⚠️ **锁顺序**：`tick()` 里的 `settings_snapshot()` 必须在**释放 alarm 锁之后**做，
-  或干脆放在拿锁之前。`settings_commit()` 自己会拿 settings 锁，如果这里拿着 alarm 锁
-  再去拿 settings 锁，就和网页线程形成锁顺序反转 → 死锁。落盘（NVS 写）同理放锁外。
+- ⚠️ **闹铃不在 `ClockSettings` 里**，自己一个模块 + 一个 NVS 命名空间。放一起的话，
+  设置页保存时会连闹铃快照一起写回去（反之亦然）→ "保存后看不到以前设的闹铃"（踩过）。
+  早期版本的 `ClockSettings::alarms` 已经挪走，`settings_load()` 里留了一行
+  `nvs.remove("alarms")` 做迁移清理。
+- `alarm_mgr` 只有自己一把锁（`lock`），不再涉及 settings 锁，所以没有锁顺序问题。
 
 **命名空间叫 `alarm_mgr` 而不是 `alarm`**：POSIX 有个 `alarm(unsigned)` 系统调用，
 `unistd.h` 里会声明，命名空间撞名直接编译不过（`alarm::isRinging()` 被解析成函数调用）。
+
+**网页字段名必须和 API 一致**：`/api/alarms` 返回 `{"e":…,"h":…,"m":…,"d":…,"w":…}`，
+页面 JS 里也得用这五个名字。曾经 JS 那边写的是 `enabled/hour/minute/duration/days`，
+两边对不上 → 页面永远显示默认值，一保存就把原来设的闹铃覆盖成默认值（用户报的 bug）。
+改 API 字段名时记得同步改 `addRow()`。
 
 ## TM1629A 协议要点（`src/tm1629a.cpp`）
 
@@ -203,6 +212,9 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
 - **WiFi 凭据**：由本项目自己的 NVS（命名空间 `rclock`）管理，`WiFi.persistent(false)` 避免核心重复落盘。
   `WiFi.setSleep(false)` 降低延迟抖动。
 - **NVS 写入慢**：`settings_commit()` 刻意把落盘放在锁外，避免阻塞时钟任务。
+- **NVS 的 Preferences 实例不是线程安全的**：`settings.cpp` 用的是一个全局 `Preferences`
+  对象，`begin()/put*/end()` 必须成对、不能被打断。所以另有一把 `nvsLock` 专门护住
+  NVS 段——网页线程和闹铃任务都可能调 `settings_commit()`，共用一个实例会交错写坏。
 - **网页资源全部内联**在 `web_app.cpp` 的 `R"HTML(...)HTML"` 原始字符串里（离线可用，无外部依赖）。改 UI 时注意 HTML 里用 `__VER__` 占位符替换版本号。
 - `web_app.cpp` 的 JSON 手写拼接用固定大小栈缓冲（`hStatus` 的 `js[1400]`）——加字段时要同步调大，否则被截断。
 - **按钮按下反馈**：移动端浏览器的 `:active` 状态太短，按下去几乎看不出来。所以 CSS 同时写了
