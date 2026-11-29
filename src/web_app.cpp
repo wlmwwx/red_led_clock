@@ -9,6 +9,7 @@
 #include "net_mgr.h"
 #include "display.h"
 #include "ota_mgr.h"
+#include "alarm_mgr.h"
 
 namespace web_app {
 
@@ -94,6 +95,7 @@ button.gray{background:#555}
 <button class="gray" onclick="api('reboot')">重启设备</button>
 <button onclick="wipe()">恢复出厂</button>
 <a href="/probe"><button class="gray">段码探测 →</button></a>
+<a href="/alarm"><button class="gray">闹铃设置 →</button></a>
 <a href="/ota"><button class="gray">固件升级 →</button></a>
 <div id="toast"></div>
 <script>
@@ -125,7 +127,8 @@ async function load(){
     `模式: ${s.mode==='portal'?'配网热点 '+s.ap:'WiFi客户端'}   IP: ${s.ip}\n`+
     `SSID: ${s.ssid||'—'}   信号: ${s.rssi}dBm   时间: ${s.now}\n`+
     `NTP: ${s.sync?'已同步':'未同步'}   上次校准: ${s.lastSync||'—'}\n`+
-    `固件槽: ${s.slot||'?'}   运行: ${s.up}s   空闲内存: ${s.heap}B`;
+    `固件槽: ${s.slot||'?'}   运行: ${s.up}s   空闲内存: ${s.heap}B\n`+
+    `闹铃: ${s.ring?'🔔 响铃中（剩 '+s.ringSec+'s）':(s.alarmN?s.alarmN+' 组已设置':'未设置')}`;
   if(!dirty) fill(s);   // 用户正在编辑时不动表单
 }
 $('tzSel').onchange=()=>{const c=$('tzSel').value==='__custom';
@@ -395,6 +398,118 @@ async function go(){
 </html>
 )HTML";
 
+// ---- 闹铃设置页 ----
+static const char PAGE_ALARM[] = R"HTML(
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>红灯钟 · 闹铃</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:14px;background:#151515;color:#eee}
+h1{font-size:1.25em}
+p.hint{font-size:.85em;color:#999;line-height:1.7}
+.arow{border:1px solid #444;border-radius:10px;padding:8px 10px;margin:10px 0}
+.arow .r1{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.arow .r1 label.en{font-size:.9em;color:#eee;margin:0}
+.days{margin-top:8px;font-size:.85em;color:#aaa}
+.days label{display:inline-block;margin:0 8px 0 0;color:#eee}
+.days input{width:auto;vertical-align:-2px;margin-right:2px}
+input[type=time],input[type=number]{box-sizing:border-box;padding:7px;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
+button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0;transition:transform .08s,filter .12s,box-shadow .12s;-webkit-tap-highlight-color:transparent}
+button:hover{filter:brightness(1.12)}
+button:active,button.pressed{transform:translateY(1px) scale(.98);filter:brightness(1.4);box-shadow:inset 0 3px 8px rgba(0,0,0,.5)}
+button:disabled{opacity:.55;filter:none}
+button.gray{background:#555}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#333;padding:10px 18px;border-radius:8px;display:none;max-width:90%}
+#ring{color:#e74c3c;font-size:.9em;margin-top:8px}
+</style>
+</head>
+<body>
+<h1>⏰ 闹铃设置</h1>
+<p class="hint">
+到点后 <b>GPIO3</b> 驱动蜂鸣器响铃，默认持续 <b>60 秒</b>（每组可单独改，1-600 秒）。<br>
+"重复"里的星期<b>一个都不勾 = 只在当天响一次</b>，响完自动关闭。响铃时屏幕会整屏闪烁。<br>
+最多 __MAX__ 组。
+</p>
+<div id="ring"></div>
+<div id="list"></div>
+<button onclick="addRow()">+ 添加一组</button>
+<button onclick="save()">保存闹铃</button>
+<fieldset style="border:1px solid #444;border-radius:10px;margin:12px 0;padding:10px 14px">
+  <legend style="color:#f66;font-weight:600;padding:0 6px">调试 / 快捷操作</legend>
+  <button class="gray" onclick="test()">试听蜂鸣器（2 秒）</button>
+  <button class="gray" onclick="stop()">停止响铃</button>
+</fieldset>
+<button class="gray" onclick="location.href='/'">返回设置</button>
+<div id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);
+const DAYS=['日','一','二','三','四','五','六'];
+// 按下反馈：移动端浏览器的 :active 状态太短，按下去几乎看不出来，
+// 这里用 pointerdown 强制给按钮加 .pressed，配合 CSS 做出明显的按下效果。
+const unpress=()=>document.querySelectorAll('button.pressed').forEach(b=>b.classList.remove('pressed'));
+document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.closest('button');if(b)b.classList.add('pressed');},true);
+document.addEventListener('pointerup',unpress,true);document.addEventListener('pointercancel',unpress,true);
+function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3000);}
+const pad=n=>(n<10?'0':'')+n;
+function addRow(a){
+  a=a||{enabled:0,hour:7,minute:0,duration:60,days:127};
+  const d=document.createElement('div'); d.className='arow';
+  d.innerHTML=
+    '<div class="r1">'+
+      '<label class="en"><input type="checkbox" class="a_en" '+(a.enabled?'checked':'')+'> 启用</label>'+
+      '<input type="time" class="a_tm" value="'+pad(a.hour)+':'+pad(a.minute)+'">'+
+      '<input type="number" class="a_dur" min="1" max="600" step="5" value="'+a.duration+'" style="width:82px"> 秒'+
+      '<button class="gray del">删除</button>'+
+    '</div>'+
+    '<div class="days">重复：'+DAYS.map((x,i)=>
+      '<label><input type="checkbox" class="a_d" data-b="'+i+'" '+((a.days>>i&1)?'checked':'')+'>'+x+'</label>').join('')+
+    '</div>';
+  d.querySelector('.del').onclick=()=>d.remove();
+  $('list').appendChild(d);
+}
+async function load(){
+  const a=await (await fetch('/api/alarms')).json();
+  $('list').innerHTML='';
+  if(!a.length) addRow();
+  a.forEach(x=>addRow(x));
+}
+async function save(){
+  const rows=[...document.querySelectorAll('.arow')];
+  const parts=rows.map(r=>{
+    const en=r.querySelector('.a_en').checked?1:0;
+    const tm=r.querySelector('.a_tm').value||'07:00';
+    const p=tm.split(':');
+    const dur=Math.min(600,Math.max(1,parseInt(r.querySelector('.a_dur').value)||60));
+    let days=0;
+    r.querySelectorAll('.a_d').forEach(c=>{if(c.checked)days|=1<<+c.dataset.b;});
+    return [en,+p[0]||0,+p[1]||0,dur,days].join(',');
+  }).join(';');
+  const r=await (await fetch('/api/alarms',{method:'POST',body:new URLSearchParams({alarms:parts})})).json();
+  toast(r.ok?'已保存':'保存失败: '+(r.msg||''));
+  if(r.ok) load();   // 回读服务器状态（比如一次性闹铃响完被自动关掉了）
+}
+async function test(){
+  const r=await (await fetch('/api/alarmtest',{method:'POST',body:''})).json();
+  toast(r.ok?'蜂鸣器试听中':'失败');
+}
+async function stop(){
+  const r=await (await fetch('/api/alarmstop',{method:'POST',body:''})).json();
+  toast(r.ok?'已停止响铃':'失败');
+}
+async function poll(){
+  try{
+    const s=await (await fetch('/api/status')).json();
+    $('ring').textContent=s.ring?('🔔 正在响铃，剩余 '+s.ringSec+' 秒'):'';
+  }catch(e){}
+}
+load(); poll(); setInterval(poll,2000);
+</script>
+</body></html>
+)HTML";
+
 // ============================================================
 // 工具
 // ============================================================
@@ -562,20 +677,22 @@ static void hStatus() {
     }
   }
 
-  char js[1024];   // 加字段时同步调大，否则 snprintf 会截断 JSON
+  char js[1400];   // 加字段时同步调大，否则 snprintf 会截断 JSON
   snprintf(js, sizeof(js),
     "{\"mode\":\"%s\",\"ap\":\"%s\",\"ip\":\"%s\",\"wifi\":%d,\"ssid\":\"%s\",\"rssi\":%d,"
     "\"now\":\"%s\",\"sync\":%d,\"lastSync\":\"%s\",\"up\":%lu,\"heap\":%u,\"slot\":\"%s\","
     "\"bri\":%d,\"blink\":%d,\"f24\":%d,\"blank\":%d,"
     "\"dimEn\":%d,\"dimS\":\"%s\",\"dimE\":\"%s\",\"dimLv\":%d,"
-    "\"tz\":\"%s\",\"ntp1\":\"%s\",\"ntp2\":\"%s\"}",
+    "\"tz\":\"%s\",\"ntp1\":\"%s\",\"ntp2\":\"%s\","
+    "\"ring\":%d,\"ringSec\":%lu,\"alarmN\":%u}",
     portal ? "portal" : "sta", apEsc, ip, wifiUp ? 1 : 0, ssidEsc,
     wifiUp ? WiFi.RSSI() : 0,
     nowS, net_mgr::timeValid() ? 1 : 0, syncS,
     (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), slot,
     cfg.brightness, cfg.blink ? 1 : 0, cfg.fmt24 ? 1 : 0, cfg.blankLead ? 1 : 0,
     cfg.dimEnable ? 1 : 0, cfg.dimStart, cfg.dimEnd, cfg.dimLevel,
-    tzEsc, n1Esc, n2Esc);
+    tzEsc, n1Esc, n2Esc,
+    alarm_mgr::isRinging() ? 1 : 0, (unsigned long)alarm_mgr::remainSec(), cfg.alarmCount);
   server.send(200, "application/json", js);
 }
 
@@ -639,10 +756,74 @@ static void hRollback() {
   }
 }
 
+// --- 闹铃 ---
+// GET: 返回所有闹铃组 [{"e":启用,"h":时,"m":分,"d":秒,"w":星期掩码}, ...]
+static void hAlarmsGet() {
+  ClockSettings cfg = settings_snapshot();
+  String out = "[";
+  for (uint8_t i = 0; i < cfg.alarmCount && i < MAX_ALARMS; i++) {
+    const Alarm &a = cfg.alarms[i];
+    if (i) out += ",";
+    out += "{\"e\":";
+    out += a.enabled ? 1 : 0;
+    out += ",\"h\":";
+    out += a.hour;
+    out += ",\"m\":";
+    out += a.minute;
+    out += ",\"d\":";
+    out += a.duration;
+    out += ",\"w\":";
+    out += a.days;
+    out += "}";
+  }
+  out += "]";
+  server.send(200, "application/json", out);
+}
+
+// POST: body = "启用,时,分,秒,星期掩码;..."（与 GET 的字段一一对应）
+static void hAlarmsSave() {
+  String s = server.arg("alarms");
+  char buf[400];
+  strlcpy(buf, s.c_str(), sizeof(buf));
+
+  ClockSettings cfg = settings_snapshot();
+  cfg.alarmCount = 0;
+  char *p = buf;
+  while (p && *p && cfg.alarmCount < MAX_ALARMS) {
+    char *semi = strchr(p, ';');
+    if (semi) *semi = 0;
+    int e = 0, h = 0, m = 0, d = 0, w = 0;
+    if (sscanf(p, "%d,%d,%d,%d,%d", &e, &h, &m, &d, &w) == 5) {
+      Alarm &a = cfg.alarms[cfg.alarmCount++];
+      a.enabled  = e != 0;
+      a.hour     = (uint8_t)constrain(h, 0, 23);
+      a.minute   = (uint8_t)constrain(m, 0, 59);
+      a.duration = (uint16_t)constrain(d, 1, ALARM_MAX_DURATION);
+      a.days     = (uint8_t)constrain(w, 0, 127);
+    }
+    p = semi ? semi + 1 : nullptr;
+  }
+  settings_commit(cfg);
+  Serial.printf("[alarm] 已保存 %u 组闹铃\n", cfg.alarmCount);
+  // 正在响的那一组被取消勾选或删掉了 → 立刻停
+  int ri = alarm_mgr::ringingIndex();
+  if (ri >= 0 && (ri >= cfg.alarmCount || !cfg.alarms[ri].enabled)) alarm_mgr::stop();
+  ok();
+}
+
 static void webTask(void *) {
   server.on("/", HTTP_GET, hRoot);
   server.on("/probe", HTTP_GET, []() { server.send(200, "text/html", PAGE_PROBE); });
   server.on("/ota", HTTP_GET, []() { server.send(200, "text/html", PAGE_OTA); });
+  server.on("/alarm", HTTP_GET, []() {
+    String page = PAGE_ALARM;
+    page.replace("__MAX__", String(MAX_ALARMS));
+    server.send(200, "text/html", page);
+  });
+  server.on("/api/alarms", HTTP_GET, hAlarmsGet);
+  server.on("/api/alarms", HTTP_POST, hAlarmsSave);
+  server.on("/api/alarmstop", HTTP_POST, []() { alarm_mgr::stop(); ok(); });
+  server.on("/api/alarmtest", HTTP_POST, []() { alarm_mgr::test(2); ok(); });
   server.on("/api/ota", HTTP_POST, hOtaDone, hOtaUpload);
   server.on("/api/rollback", HTTP_POST, hRollback);
   server.on("/api/status", HTTP_GET, hStatus);

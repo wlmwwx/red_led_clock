@@ -9,6 +9,7 @@
 #include "segmap.h"
 #include "tm1629a.h"
 #include "settings.h"
+#include "alarm_mgr.h"
 
 static QueueHandle_t q;
 static uint8_t shadow[16];  // 显存影子，唯一写入方是 UI 任务
@@ -29,6 +30,7 @@ static uint8_t lastFont[4];
 static bool lastColon = false;
 static bool lastValid = false;
 static uint8_t lastBri = 0xFF;  // 0xFF = 未初始化，强制首次写入
+static bool lastRing = false;   // 上一次渲染时的闹铃状态（变了就打日志）
 
 static uint8_t fontOf(int v) {
   if (v == -1) return SEG7_BLANK;
@@ -71,6 +73,14 @@ static bool dimNow(const ClockSettings &cfg) {
 static void renderClock() {
   ClockSettings cfg = settings_snapshot();
 
+  // 闹铃响铃时整屏闪烁（正常时间 ⇄ 全灭），一眼就知道是闹铃在响
+  bool ring = alarm_mgr::isRinging();
+  if (ring != lastRing) {   // 状态变化打一条日志，串口上能确认闪烁确实在跑
+    lastRing = ring;
+    Serial.printf("[display] 闹铃%s\n", ring ? "开始（整屏闪烁）" : "结束");
+  }
+  bool ringShow = !ring || (((millis() / 400) & 1) == 0);
+
   // 未同步前显示 "----"（冒号灭），兼作"没网/没时间"状态指示
   int v[4] = {-2, -2, -2, -2};
   bool colon = false;
@@ -86,6 +96,11 @@ static void renderClock() {
     if (cfg.blankLead && v[0] == 0) v[0] = -1;
     colon = cfg.blink ? (((millis() / 500) & 1) == 0) : true;
     if (dimNow(cfg)) bri = cfg.dimLevel;
+  }
+
+  if (!ringShow) {   // 响铃的"灭"相位：整屏清空
+    for (int i = 0; i < 4; i++) v[i] = -1;
+    colon = false;
   }
 
   uint8_t nf[4] = {fontOf(v[0]), fontOf(v[1]), fontOf(v[2]), fontOf(v[3])};

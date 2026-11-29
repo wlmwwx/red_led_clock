@@ -5,7 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## 项目性质
 
 ESP32-C3 + TM1629A 四位共阴 7 段红色 LED 时钟。Arduino-esp32 (PlatformIO)。
-**支持 Web OTA**（自己实现的，见下），**没有自动化测试框架**——验证靠实机 + headless Chrome。
+**支持 Web OTA**（自己实现的，见下）和**多组闹铃**（GPIO3 驱动蜂鸣器，见下），
+**没有自动化测试框架**——验证靠实机 + headless Chrome。
 源码注释、网页 UI、串口日志一律用中文——新增代码请保持同样风格。
 
 ## 常用命令
@@ -46,18 +47,31 @@ Node 侧用**内置的 `WebSocket`**（Node ≥ 22）连 `http://127.0.0.1:9222/
 「轮询不覆盖用户输入」时，除了确认输入框的值没被改掉，还要读状态栏里的运行秒数确认
 轮询确实跑过了——否则测试可能只是因为轮询压根没触发而"通过"。
 
+**验证闹铃**（这类"到点才发生"的功能尤其要证明触发条件真的成立）：
+
+```bash
+# 1) 把闹铃设到 1-2 分钟以后（星期掩码 0 = 只响一次）
+curl -X POST -d "alarms=1,7,30,60,127" http://<IP>/api/alarms
+# 2) 同时盯着串口日志，应看到 "[alarm] 闹铃 #0 触发: 07:30 持续 60s"
+# 3) /api/status 的 ring/ringSec 在响铃期间应为 1 / 递减
+```
+
+只听日志不够：还要确认响铃**持续了设定的时长**（曾经因为一次性闹铃在触发瞬间就被
+自动关闭，响了 0.2 秒就停，日志里"触发"看起来一切正常）。
+
 ## 架构
 
 三个 FreeRTOS 任务（`include/config.h` 定义栈/优先级），`loop()` 里只有 `vTaskDelay(portMAX_DELAY)`：
 
 | 任务 | 优先级 | 职责 |
 |---|---|---|
-| `ui` | 5 | 独占 TM1629A 总线：时钟渲染、冒号闪烁、夜间降亮度、探测工具 |
+| `ui` | 5 | 独占 TM1629A 总线：时钟渲染、冒号闪烁、夜间降亮度、探测工具、闹铃闪烁 |
+| `alarm` | 4 | 闹铃定时检查（200ms 一拍）+ 蜂鸣器 GPIO3 驱动 |
 | `net` | 3 | WiFi STA/AP 状态机、captive portal DNS、SNTP 启停 |
-| `web` | 3 | Arduino `WebServer`(80)：设置页 / 门户页 / 探测页 / OTA 升级页 / JSON API |
+| `web` | 3 | Arduino `WebServer`(80)：设置页 / 门户页 / 探测页 / 闹铃页 / OTA 升级页 / JSON API |
 
-网页有 4 个页面，全部是 `web_app.cpp` 里内联的原始字符串：设置页 `/`、配网门户 `/`（AP 模式
-首页）、段码探测 `/probe`、固件升级 `/ota`。
+网页有 5 个页面，全部是 `web_app.cpp` 里内联的原始字符串：设置页 `/`、配网门户 `/`（AP 模式
+首页）、段码探测 `/probe`、闹铃 `/alarm`、固件升级 `/ota`。
 
 跨线程只有两条通道，没有全局锁：
 
@@ -65,6 +79,7 @@ Node 侧用**内置的 `WebSocket`**（Node ≥ 22）连 `http://127.0.0.1:9222/
    `shadow[16]` 显存影子是唯一写入方，只属于 `ui` 任务，所以显存访问天然无锁。
 2. **设置**：`settings_snapshot()` 加锁拷贝出整个 `ClockSettings`；`settings_commit()` 加锁替换。
    **不要直接读写 `g_cfg`**（唯一例外：`display.cpp` 的 `ProbeBri` 分支直接读了 `g_cfg.brightness`，属已知特例）。
+3. **闹铃状态**：`alarm_mgr::isRinging()` 读一个 `volatile bool`，谁都能读，不用加锁。
 
 ⚠️ **启动顺序是硬约束**：`main.cpp` 里 `net_mgr::begin()` 必须排在 `web_app::begin()` 前面，
 且 `net_mgr::begin()` 内部**同步**调用 `WiFi.mode()`。原因：第一次 `WiFi.mode()` 会触发
@@ -119,6 +134,27 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
   （8KB，NVS 不受影响），让 bootloader 按约定启动 factory 应用（= 刚烧的 app0）。
   `/api/status` 的 `slot` 字段能看出当前跑在哪个槽。
 
+## 闹铃（`src/alarm_mgr.*` + `src/web_app.cpp`）
+
+设置页 →「闹铃设置 →」→ `/alarm` 页。最多 8 组（`MAX_ALARMS`），NVS 里存成一条紧凑字符串
+（键 `alarms`）：`启用,时,分,秒,星期掩码;...`，星期掩码 bit0=周日 … bit6=周六，
+`0` = 只在当天响一次。
+
+- 独立 `alarm` 任务每 200ms 查一次时间，到点就把蜂鸣器（GPIO3）拉起、记开始时刻，
+  时间到自动停。响铃状态是一个 `volatile` 标志，显示层据此决定要不要整屏闪烁。
+- `alarm_mgr::test(2)` 是"试听"，用 `ringIdx == -2` 表示，它不属于任何已保存的闹铃组。
+- **一次性闹铃（掩码=0）是"响完才自动关闭"**，不是在触发瞬间关闭。触发瞬间就关的话，
+  `tick()` 里的"这一组还在吗"判断会立刻为假 → 响了 0.2 秒就被停掉（踩过这个坑）。
+- `tick()` 里判断"这一组还在吗"只看 `ringIdx < cfg.alarmCount`（有没有被删掉），
+  **不看 `enabled`**——否则和上面的自动关闭打架。用户在网页上取消勾选「启用」时，
+  由 `hAlarmsSave()` 显式调 `alarm_mgr::stop()` 停铃。
+- ⚠️ **锁顺序**：`tick()` 里的 `settings_snapshot()` 必须在**释放 alarm 锁之后**做，
+  或干脆放在拿锁之前。`settings_commit()` 自己会拿 settings 锁，如果这里拿着 alarm 锁
+  再去拿 settings 锁，就和网页线程形成锁顺序反转 → 死锁。落盘（NVS 写）同理放锁外。
+
+**命名空间叫 `alarm_mgr` 而不是 `alarm`**：POSIX 有个 `alarm(unsigned)` 系统调用，
+`unistd.h` 里会声明，命名空间撞名直接编译不过（`alarm::isRinging()` 被解析成函数调用）。
+
 ## TM1629A 协议要点（`src/tm1629a.cpp`）
 
 - 三线 bit-bang：STB 帧同步，CLK 上升沿采样，**LSB first**；命令之间 STB 必须回高。
@@ -168,7 +204,7 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
   `WiFi.setSleep(false)` 降低延迟抖动。
 - **NVS 写入慢**：`settings_commit()` 刻意把落盘放在锁外，避免阻塞时钟任务。
 - **网页资源全部内联**在 `web_app.cpp` 的 `R"HTML(...)HTML"` 原始字符串里（离线可用，无外部依赖）。改 UI 时注意 HTML 里用 `__VER__` 占位符替换版本号。
-- `web_app.cpp` 的 JSON 手写拼接用固定大小栈缓冲（`hStatus` 的 `js[1024]`）——加字段时要同步调大，否则被截断。
+- `web_app.cpp` 的 JSON 手写拼接用固定大小栈缓冲（`hStatus` 的 `js[1400]`）——加字段时要同步调大，否则被截断。
 - **按钮按下反馈**：移动端浏览器的 `:active` 状态太短，按下去几乎看不出来。所以 CSS 同时写了
   `button:active,button.pressed{...}`，并用 `pointerdown` 给按钮强制加 `.pressed` 类、
   `pointerup`/`pointercancel` 移除。四个页面共用同一段样式和脚本，新增页面要一并带上。
@@ -187,6 +223,7 @@ src/settings.*      NVS 设置（snapshot/commit 互斥访问）
 src/tm1629a.*       三线 bit-bang 驱动
 src/display.*       逻辑帧缓冲 → 映射翻译 → 显存；UI 任务与命令队列
 src/net_mgr.*       WiFi 状态机 / captive portal / SNTP
+src/alarm_mgr.*     闹铃：定时检查 + 蜂鸣器驱动
 src/ota_mgr.*       Web OTA 状态机（包装 arduino 的 Update 类）
 src/web_app.*       全部网页与 API
 ```
