@@ -4,7 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目性质
 
-ESP32-C3 + TM1629A 四位共阴 7 段红色 LED 时钟。Arduino-esp32 (PlatformIO)，无 OTA、无测试框架。
+ESP32-C3 + TM1629A 四位共阴 7 段红色 LED 时钟。Arduino-esp32 (PlatformIO)。
+**支持 Web OTA**（自己实现的，见下），**没有自动化测试框架**——验证靠实机 + headless Chrome。
 源码注释、网页 UI、串口日志一律用中文——新增代码请保持同样风格。
 
 ## 常用命令
@@ -13,14 +14,37 @@ ESP32-C3 + TM1629A 四位共阴 7 段红色 LED 时钟。Arduino-esp32 (Platform
 
 ```bash
 ~/.platformio/penv/bin/pio run                # 编译
-~/.platformio/penv/bin/pio run -t upload      # 烧录
+~/.platformio/penv/bin/pio run -t upload      # 烧录（会自动清 otadata，见"Web OTA"）
 ~/.platformio/penv/bin/pio device monitor     # 串口日志 (115200)
-~/.platformio/penv/bin/pio run -t clean       # 全量重编（改了 segmap.h 后通常不必，改了 include/ 也建议）
+~/.platformio/penv/bin/pio run -t erase        # 整片擦除（变砖自救专用，会连 WiFi 凭据一起清）
+~/.platformio/penv/bin/pio run -t clean        # 全量重编（改了 include/ 建议）
 ```
 
-烧录后设备自身会开热点 `RedLedClock-XXXX`（AP 口 `http://192.168.4.1`），联网后可用 `http://redclock.local`。
+**改完代码怎么发到设备上**：改 `include/segmap.h` 这类只需重编译的部分 → `pio run` →
+可以直接在网页「固件升级」上传 `firmware.bin`（Web OTA，不用插 USB）；要改 `src/` 里的逻辑
+则需要 USB 烧录（`pio run -t upload`）。两种方式都用「app0 = factory 兜底 + 两个 OTA 槽」的分区表。
+
+烧录后设备若没有 WiFi 凭据会开热点 `RedLedClock-XXXX`（AP 口 `http://192.168.4.1`），
+联网后可用 `http://redclock.local`；**IP 由 DHCP 分配，会变**，别写死。
 
 平台版本：`platform = espressif32` @ 7.1.3，核心 arduino-esp32 **2.0.17 (IDF 4.4)**。升级核心会破坏 `esp_sntp` 相关 API 调用（见下）。
+
+## 网页改动怎么验证
+
+没有自动化测试框架。改完 `web_app.cpp` 除了肉眼点，还可以用 headless Chrome + CDP 真跑一遍：
+
+```bash
+google-chrome --headless=new --disable-gpu --remote-debugging-port=9222 \
+    --user-data-dir=/tmp/chrome-prof about:blank &
+```
+
+Node 侧用**内置的 `WebSocket`**（Node ≥ 22）连 `http://127.0.0.1:9222/json` 里拿到的
+`webSocketDebuggerUrl`，发 CDP 命令（`Page.navigate` / `Runtime.evaluate`）就能在页面里执行 JS
+并把结果读回来。
+
+要点：**光看"结果对"没有说服力，要同时证明"触发条件真的发生了"**。比如验证
+「轮询不覆盖用户输入」时，除了确认输入框的值没被改掉，还要读状态栏里的运行秒数确认
+轮询确实跑过了——否则测试可能只是因为轮询压根没触发而"通过"。
 
 ## 架构
 
@@ -30,7 +54,10 @@ ESP32-C3 + TM1629A 四位共阴 7 段红色 LED 时钟。Arduino-esp32 (Platform
 |---|---|---|
 | `ui` | 5 | 独占 TM1629A 总线：时钟渲染、冒号闪烁、夜间降亮度、探测工具 |
 | `net` | 3 | WiFi STA/AP 状态机、captive portal DNS、SNTP 启停 |
-| `web` | 3 | Arduino `WebServer`(80)：设置页 / 门户页 / 探测页 / JSON API |
+| `web` | 3 | Arduino `WebServer`(80)：设置页 / 门户页 / 探测页 / OTA 升级页 / JSON API |
+
+网页有 4 个页面，全部是 `web_app.cpp` 里内联的原始字符串：设置页 `/`、配网门户 `/`（AP 模式
+首页）、段码探测 `/probe`、固件升级 `/ota`。
 
 跨线程只有两条通道，没有全局锁：
 
@@ -103,7 +130,9 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
 
 ## 容易踩的坑
 
-- **引脚**：C3 必须避开 GPIO6-11（内置 flash）、18/19（USB）、20/21（UART0 日志）。当前用 4/5/10。
+- **引脚**：C3 上要避开 18/19（原生 USB）、20/21（UART0 日志）。flash 引脚**随模块而变**：
+  裸片用 GPIO12–17，而 C3-MINI-1 一类把 flash 接到 GPIO7–12 的模块上 **GPIO10 会撞 flash**。
+  本板用 GPIO4/5/10 实测可用，说明不是后一种接法——但换模块时要重新确认。
 - **串口无日志**：`Serial` = **UART0(GPIO20/21)**，经板载 CH343(USB-UART 桥) 出去，
   设备节点是 `/dev/ttyACM*`。板级定义带 `-DARDUINO_USB_MODE=1`（原生 USB-Serial-JTAG
   可用，名为 `USBSerial`），但**不要**加 `-DARDUINO_USB_CDC_ON_BOOT=1` —— 那会把 `Serial`
@@ -139,7 +168,10 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
   `WiFi.setSleep(false)` 降低延迟抖动。
 - **NVS 写入慢**：`settings_commit()` 刻意把落盘放在锁外，避免阻塞时钟任务。
 - **网页资源全部内联**在 `web_app.cpp` 的 `R"HTML(...)HTML"` 原始字符串里（离线可用，无外部依赖）。改 UI 时注意 HTML 里用 `__VER__` 占位符替换版本号。
-- `web_app.cpp` 的 JSON 手写拼接用固定大小栈缓冲（`hStatus` 的 `js[768]`）——加字段时要同步调大，否则被截断。
+- `web_app.cpp` 的 JSON 手写拼接用固定大小栈缓冲（`hStatus` 的 `js[1024]`）——加字段时要同步调大，否则被截断。
+- **按钮按下反馈**：移动端浏览器的 `:active` 状态太短，按下去几乎看不出来。所以 CSS 同时写了
+  `button:active,button.pressed{...}`，并用 `pointerdown` 给按钮强制加 `.pressed` 类、
+  `pointerup`/`pointercancel` 移除。四个页面共用同一段样式和脚本，新增页面要一并带上。
 
 ## 目录
 
