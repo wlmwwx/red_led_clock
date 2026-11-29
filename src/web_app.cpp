@@ -104,6 +104,21 @@ const unpress=()=>document.querySelectorAll('button.pressed').forEach(b=>b.class
 document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.closest('button');if(b)b.classList.add('pressed');},true);
 document.addEventListener('pointerup',unpress,true);document.addEventListener('pointercancel',unpress,true);
 function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3000);}
+// 用户改动过表单后，5 秒轮询就不再覆盖输入框 ——
+// 否则刚输入的值（比如亮度）会被服务器上的旧值刷回去，看着像"改完就弹回去"。
+let dirty=false;
+document.querySelectorAll('input,select').forEach(el=>{
+  el.addEventListener('input',()=>{dirty=true;});
+  el.addEventListener('change',()=>{dirty=true;});
+});
+function fill(s){
+  $('bri').value=s.bri; $('blink').checked=s.blink; $('f24').checked=s.f24; $('blank').checked=s.blank;
+  $('dimEn').checked=s.dimEn; $('dimS').value=s.dimS; $('dimE').value=s.dimE; $('dimLv').value=s.dimLv;
+  const matched=[...$('tzSel').options].some(o=>o.value===s.tz);
+  $('tzSel').value=matched?s.tz:'__custom';
+  $('tz').style.display=matched?'none':'block';
+  $('tz').value=s.tz; $('ntp1').value=s.ntp1; $('ntp2').value=s.ntp2;
+}
 async function load(){
   const s=await (await fetch('/api/status')).json();
   $('st').textContent =
@@ -111,12 +126,7 @@ async function load(){
     `SSID: ${s.ssid||'—'}   信号: ${s.rssi}dBm   时间: ${s.now}\n`+
     `NTP: ${s.sync?'已同步':'未同步'}   上次校准: ${s.lastSync||'—'}\n`+
     `固件槽: ${s.slot||'?'}   运行: ${s.up}s   空闲内存: ${s.heap}B`;
-  $('bri').value=s.bri; $('blink').checked=s.blink; $('f24').checked=s.f24; $('blank').checked=s.blank;
-  $('dimEn').checked=s.dimEn; $('dimS').value=s.dimS; $('dimE').value=s.dimE; $('dimLv').value=s.dimLv;
-  const matched=[...$('tzSel').options].some(o=>o.value===s.tz);
-  $('tzSel').value=matched?s.tz:'__custom';
-  $('tz').style.display=matched?'none':'block';
-  $('tz').value=s.tz; $('ntp1').value=s.ntp1; $('ntp2').value=s.ntp2;
+  if(!dirty) fill(s);   // 用户正在编辑时不动表单
 }
 $('tzSel').onchange=()=>{const c=$('tzSel').value==='__custom';
   $('tz').style.display=c?'block':'none';
@@ -128,7 +138,9 @@ async function save(){
     dimS:$('dimS').value, dimE:$('dimE').value, dimLv:$('dimLv').value,
     tz:$('tz').value||'CST-8', ntp1:$('ntp1').value, ntp2:$('ntp2').value});
   const r=await (await fetch('/api/save',{method:'POST',body:p})).json();
-  toast(r.ok?'已保存':'保存失败'); load();
+  toast(r.ok?'已保存':'保存失败');
+  if(r.ok) dirty=false;   // 保存成功后恢复轮询同步（load 会用服务器上的值回填）
+  load();
 }
 async function api(ep){
   const r=await (await fetch('/api/'+ep,{method:'POST',body:''})).json();

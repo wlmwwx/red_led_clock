@@ -124,6 +124,9 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
   而本板 flash 芯片（0xC2/0x2016）只能用 DIO —— QIO bootloader 读不到 app，
   会静默地 `esp_restart()` 无限重启，App 连一行日志都出不来。
   板子用 `airm2m_core_esp32c3`（`build.flash_mode = dio`）。
+- **设置页的 5 秒轮询**：状态栏（模式/IP/NTP/槽位/内存）每 5 秒刷新，但**绝不能覆盖用户正在编辑的输入框**——
+  否则刚输入的亮度之类会被服务器旧值刷回去。页面上用 `dirty` 标记：任一 input/select 改动后置位，
+  `fill()` 只在 `!dirty` 时才回填；保存成功后清 `dirty` 恢复同步。
 - **启动时 lwIP assert**（`tcpip_send_msg_wait_sem ... Invalid mbox`）：web 任务在 lwIP 的
   TCP/IP 线程起来之前就 `server.begin()` 开 socket 了 —— 见上面"启动顺序是硬约束"。
 - **SNTP API**：`net_mgr.cpp` 用的是 IDF 4.4 版 `esp_sntp.h`（`esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL)`、`sntp_set_time_sync_notification_cb`）。
