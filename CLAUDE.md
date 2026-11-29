@@ -82,6 +82,10 @@ TCP/IP 线程没起来时 lwIP 直接 assert（`tcpip_send_msg_wait_sem ... Inva
   逐扇区擦除，并把镜像头前 16 字节留到最后才写回，半截固件不会被当成可启动镜像。
 - `Update.end(true)` 内部会校验镜像并 `esp_ota_set_boot_partition()` 切换启动分区。
 - **不要**把 OTA 目标写成 app0（factory）：那是兜底槽，写坏了就失去回退能力。
+- 「回退到出厂固件」(`ota_mgr::rollbackToFactory`) 的做法：**擦掉整个 otadata 分区**。
+  factory 应用不是 OTA 分区，`esp_ota_set_boot_partition()` 不接受它；但 IDF 的约定是
+  otadata 为空时 bootloader 启动 factory 应用，所以擦掉就等于"选回 app0"。
+  只动 otadata 这 8KB，NVS 不受影响。
 - ⚠️ **otadata 是追加写的日志**：PlatformIO 烧录时写的 boot_app0.bin 排在 Web OTA
   追加的条目**前面**，bootloader 取最后一条有效记录 → 直接 `pio run -t upload` 的话
   设备会继续跑上次 OTA 的旧固件。`scripts/after_upload.py` 在烧录后清掉 otadata

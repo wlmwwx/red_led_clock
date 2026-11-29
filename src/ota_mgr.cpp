@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <string.h>
 #include "ota_mgr.h"
 
@@ -76,6 +77,28 @@ void abort() {
     snprintf(errBuf, sizeof(errBuf), "已取消");
     st = FAILED;
   }
+}
+
+// 回退到出厂固件(app0)。
+// factory 应用不是 OTA 分区，esp_ota_set_boot_partition() 不接受它；IDF 的约定是
+// **otadata 为空时 bootloader 启动 factory 应用**，所以这里把 otadata 整段擦掉，
+// 重启后就回到 app0。只动 otadata 这 8KB，NVS（WiFi 凭据/设置）不受影响。
+bool rollbackToFactory() {
+  reset();
+  const esp_partition_t *otadata =
+      esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+  if (!otadata) {
+    snprintf(errBuf, sizeof(errBuf), "找不到 otadata 分区");
+    st = FAILED;
+    return false;
+  }
+  if (esp_partition_erase_range(otadata, 0, otadata->size) != ESP_OK) {
+    snprintf(errBuf, sizeof(errBuf), "擦除 otadata 失败");
+    st = FAILED;
+    return false;
+  }
+  st = DONE;   // 等调用方安排重启
+  return true;
 }
 
 State state() { return st; }

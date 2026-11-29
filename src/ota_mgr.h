@@ -24,6 +24,7 @@ bool        start();             // 开始：选目标槽、准备擦除
 bool        write(const uint8_t *buf, size_t len);
 bool        finish();            // 收尾：校验 + 切换启动分区
 void        abort();             // 放弃写入
+bool        rollbackToFactory(); // 回退到出厂固件(app0)：清空 otadata，重启后生效
 
 State       state();
 size_t      written();           // 已写入字节

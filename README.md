@@ -61,6 +61,9 @@ pio device monitor         # 串口日志
 **操作**：设置页 → 「固件升级 →」→ 选 `.pio/build/red-led-clock/firmware.bin` → 开始升级。
 上传完设备自动重启到新固件。
 
+也可以在同一个页面点「**回退到出厂固件**」：设备会清空 otadata 启动记录并重启，
+bootloader 按 IDF 的约定（otadata 为空 → 启动 factory 应用）回到 app0 槽里的出厂固件。
+
 **原理**（`src/ota_mgr.cpp` + `src/web_app.cpp`）：
 
 - 分区表有三个 app 槽（见 `partitions.csv`）：
@@ -88,8 +91,8 @@ Web OTA 追加的条目**前面**，bootloader 取最后一条有效记录 —�
 bootloader 没有启动分区记录就按约定启动 factory 应用，也就是刚烧进去的那份。
 设置页的「状态」里能看到当前跑在哪个槽（`app0` = 出厂固件，`app1`/`app2` = OTA 槽）。
 
-**已验证**：连续多次 Web OTA 均成功，升级后设备分别跑在 app1 / app2，
-app0 的出厂固件保持完好；USB 烧录后回到 app0。WiFi / NTP / Web 服务均正常。
+**已验证**：USB 烧录 → app0、Web OTA → app1、回退出厂 → app0 往返全部正常，
+app0 的出厂固件保持完好；WiFi / NTP / Web 服务均正常。
 
 ## 变砖自救
 

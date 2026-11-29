@@ -35,7 +35,10 @@ legend{color:#f66;font-weight:600;padding:0 6px}
 label{display:block;margin:8px 0 2px;font-size:.88em;color:#aaa}
 input,select{width:100%;box-sizing:border-box;padding:8px;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
 .row{display:flex;gap:10px}.row>div{flex:1}
-button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0}
+button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0;transition:transform .08s,filter .12s,box-shadow .12s;-webkit-tap-highlight-color:transparent}
+button:hover{filter:brightness(1.12)}
+button:active,button.pressed{transform:translateY(1px) scale(.98);filter:brightness(1.4);box-shadow:inset 0 3px 8px rgba(0,0,0,.5)}
+button:disabled{opacity:.55;filter:none}
 button.gray{background:#555}
 .chk label{display:inline-block;margin:10px 14px 0 0;color:#eee;font-size:.95em}
 .chk input{width:auto}
@@ -95,6 +98,11 @@ button.gray{background:#555}
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);
+// 按下反馈：移动端浏览器的 :active 状态太短，按下去几乎看不出来，
+// 这里用 pointerdown 强制给按钮加 .pressed，配合 CSS 做出明显的按下效果。
+const unpress=()=>document.querySelectorAll('button.pressed').forEach(b=>b.classList.remove('pressed'));
+document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.closest('button');if(b)b.classList.add('pressed');},true);
+document.addEventListener('pointerup',unpress,true);document.addEventListener('pointercancel',unpress,true);
 function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3000);}
 async function load(){
   const s=await (await fetch('/api/status')).json();
@@ -151,7 +159,10 @@ fieldset{border:1px solid #444;border-radius:10px;margin:14px 0;padding:12px 14p
 legend{color:#f66;font-weight:600;padding:0 6px}
 label{display:block;margin:10px 0 4px;font-size:.88em;color:#aaa}
 input,select{width:100%;box-sizing:border-box;padding:9px;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
-button{padding:10px 16px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:1em;margin:4px 6px 4px 0}
+button{padding:10px 16px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:1em;margin:4px 6px 4px 0;transition:transform .08s,filter .12s,box-shadow .12s;-webkit-tap-highlight-color:transparent}
+button:hover{filter:brightness(1.12)}
+button:active,button.pressed{transform:translateY(1px) scale(.98);filter:brightness(1.4);box-shadow:inset 0 3px 8px rgba(0,0,0,.5)}
+button:disabled{opacity:.55;filter:none}
 button.gray{background:#555}
 p{color:#999;font-size:.85em}
 </style>
@@ -168,6 +179,11 @@ p{color:#999;font-size:.85em}
 </fieldset>
 <script>
 const $=id=>document.getElementById(id);
+// 按下反馈：移动端浏览器的 :active 状态太短，按下去几乎看不出来，
+// 这里用 pointerdown 强制给按钮加 .pressed，配合 CSS 做出明显的按下效果。
+const unpress=()=>document.querySelectorAll('button.pressed').forEach(b=>b.classList.remove('pressed'));
+document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.closest('button');if(b)b.classList.add('pressed');},true);
+document.addEventListener('pointerup',unpress,true);document.addEventListener('pointercancel',unpress,true);
 async function scan(){
   $('net').innerHTML='<option>扫描中…</option>';
   try{
@@ -204,7 +220,10 @@ p.hint{color:#999;font-size:.85em;line-height:1.7}
 fieldset{border:1px solid #444;border-radius:10px;margin:12px 0;padding:10px 14px}
 legend{color:#f66;font-weight:600;padding:0 6px}
 input{box-sizing:border-box;padding:8px;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
-button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0}
+button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0;transition:transform .08s,filter .12s,box-shadow .12s;-webkit-tap-highlight-color:transparent}
+button:hover{filter:brightness(1.12)}
+button:active,button.pressed{transform:translateY(1px) scale(.98);filter:brightness(1.4);box-shadow:inset 0 3px 8px rgba(0,0,0,.5)}
+button:disabled{opacity:.55;filter:none}
 button.gray{background:#555}
 </style>
 </head>
@@ -241,6 +260,11 @@ button.gray{background:#555}
 </fieldset>
 <script>
 const $=id=>document.getElementById(id);
+// 按下反馈：移动端浏览器的 :active 状态太短，按下去几乎看不出来，
+// 这里用 pointerdown 强制给按钮加 .pressed，配合 CSS 做出明显的按下效果。
+const unpress=()=>document.querySelectorAll('button.pressed').forEach(b=>b.classList.remove('pressed'));
+document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.closest('button');if(b)b.classList.add('pressed');},true);
+document.addEventListener('pointerup',unpress,true);document.addEventListener('pointercancel',unpress,true);
 async function post(ep,p){await fetch('/api/'+ep,{method:'POST',body:new URLSearchParams(p)});}
 function cell(on){post('cell',{a:$('a').value,b:$('b').value,on:on?1:0});}
 function clr(){post('cell',{a:0,b:0,clear:1});}
@@ -284,7 +308,10 @@ p.hint{font-size:.85em;color:#999;line-height:1.7}
 fieldset{border:1px solid #444;border-radius:10px;margin:12px 0;padding:10px 14px}
 legend{color:#f66;font-weight:600;padding:0 6px}
 input[type=file]{width:100%;box-sizing:border-box;background:#222;color:#eee;padding:8px;border:1px solid #444;border-radius:6px}
-button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0}
+button{padding:9px 14px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:.95em;margin:4px 6px 4px 0;transition:transform .08s,filter .12s,box-shadow .12s;-webkit-tap-highlight-color:transparent}
+button:hover{filter:brightness(1.12)}
+button:active,button.pressed{transform:translateY(1px) scale(.98);filter:brightness(1.4);box-shadow:inset 0 3px 8px rgba(0,0,0,.5)}
+button:disabled{opacity:.55;filter:none}
 button.gray{background:#555}
 #bar{height:16px;background:#222;border:1px solid #444;border-radius:8px;overflow:hidden;margin-top:12px}
 #fill{height:100%;width:0;background:#c0392b;transition:width .2s}
@@ -307,9 +334,23 @@ button.gray{background:#555}
 </fieldset>
 <div id="bar"><div id="fill"></div></div>
 <div id="msg"></div>
+<fieldset><legend>回退</legend>
+  <p class="hint">回到出厂固件（app0 槽里用 USB 烧录的那份）。设备会清空启动分区记录并重启。</p>
+  <button class="gray" onclick="rb()">回退到出厂固件</button>
+</fieldset>
 <script>
 const $=id=>document.getElementById(id);
+// 按下反馈：移动端浏览器的 :active 状态太短，按下去几乎看不出来，
+// 这里用 pointerdown 强制给按钮加 .pressed，配合 CSS 做出明显的按下效果。
+const unpress=()=>document.querySelectorAll('button.pressed').forEach(b=>b.classList.remove('pressed'));
+document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.closest('button');if(b)b.classList.add('pressed');},true);
+document.addEventListener('pointerup',unpress,true);document.addEventListener('pointercancel',unpress,true);
 function msg(t,c){const m=$('msg');m.textContent=t;m.className=c||'';}
+async function rb(){
+  if(!confirm('确定回退到出厂固件？设备会重启。'))return;
+  const r=await (await fetch('/api/rollback',{method:'POST',body:''})).json();
+  msg(r.ok?'正在重启回到出厂固件…':'回退失败: '+(r.msg||''),r.ok?'ok':'err');
+}
 async function go(){
   const f=$('f').files[0];
   if(!f){msg('请先选择 firmware.bin');return;}
@@ -573,11 +614,25 @@ static void hOtaDone() {
   }
 }
 
+// 回退到出厂固件：清空 otadata，重启后 bootloader 按约定启动 factory 应用(app0)
+static void hRollback() {
+  if (ota_mgr::rollbackToFactory()) {
+    Serial.println("[ota] 已清空 otadata，重启后回到出厂固件(app0)");
+    restartAtMs = millis() + 1500;
+    server.send(200, "application/json", "{\"ok\":true,\"msg\":\"正在重启回到出厂固件\"}");
+  } else {
+    String msg = ota_mgr::error();
+    server.send(200, "application/json",
+                String("{\"ok\":false,\"msg\":\"") + msg + "\"}");
+  }
+}
+
 static void webTask(void *) {
   server.on("/", HTTP_GET, hRoot);
   server.on("/probe", HTTP_GET, []() { server.send(200, "text/html", PAGE_PROBE); });
   server.on("/ota", HTTP_GET, []() { server.send(200, "text/html", PAGE_OTA); });
   server.on("/api/ota", HTTP_POST, hOtaDone, hOtaUpload);
+  server.on("/api/rollback", HTTP_POST, hRollback);
   server.on("/api/status", HTTP_GET, hStatus);
   server.on("/api/save", HTTP_POST, hSave);
   server.on("/api/savewifi", HTTP_POST, hSaveWifi);
