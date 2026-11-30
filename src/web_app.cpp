@@ -57,6 +57,10 @@ button.gray{background:#555}
     <label><input id="f24" type="checkbox"> 24 小时制</label>
     <label><input id="blank" type="checkbox"> 熄灭小时前导零 (9:41)</label>
   </div>
+  <div class="chk">
+    <label><input id="dtShow" type="checkbox"> 交替显示日期 (月日)</label>
+  </div>
+  <label>交替间隔 (秒)</label><input id="dtIv" type="number" min="1" max="600">
 </fieldset>
 <fieldset><legend>夜间降亮度</legend>
   <div class="chk"><label><input id="dimEn" type="checkbox"> 启用</label></div>
@@ -115,6 +119,7 @@ document.querySelectorAll('input,select').forEach(el=>{
 });
 function fill(s){
   $('bri').value=s.bri; $('blink').checked=s.blink; $('f24').checked=s.f24; $('blank').checked=s.blank;
+  $('dtShow').checked=s.dtShow; $('dtIv').value=s.dtIv;
   $('dimEn').checked=s.dimEn; $('dimS').value=s.dimS; $('dimE').value=s.dimE; $('dimLv').value=s.dimLv;
   const matched=[...$('tzSel').options].some(o=>o.value===s.tz);
   $('tzSel').value=matched?s.tz:'__custom';
@@ -128,7 +133,8 @@ async function load(){
     `SSID: ${s.ssid||'—'}   信号: ${s.rssi}dBm   时间: ${s.now}\n`+
     `NTP: ${s.sync?'已同步':'未同步'}   上次校准: ${s.lastSync||'—'}\n`+
     `固件槽: ${s.slot||'?'}   运行: ${s.up}s   空闲内存: ${s.heap}B\n`+
-    `闹铃: ${s.ring?'🔔 响铃中（剩 '+s.ringSec+'s）':(s.alarmN?s.alarmN+' 组已设置':'未设置')}`;
+    `闹铃: ${s.ring?'🔔 响铃中（剩 '+s.ringSec+'s）':(s.alarmN?s.alarmN+' 组已设置':'未设置')}\n`+
+    `显示: ${s.dtShow?(s.datePh?'📅 日期 (月日)':'🕐 时间')+'  间隔 '+s.dtIv+'s':'只显示时间'}   屏幕: [${s.disp}]`;
   if(!dirty) fill(s);   // 用户正在编辑时不动表单
 }
 $('tzSel').onchange=()=>{const c=$('tzSel').value==='__custom';
@@ -138,6 +144,7 @@ async function save(){
   const p=new URLSearchParams({
     bri:$('bri').value, blink:$('blink').checked?'1':'0', f24:$('f24').checked?'1':'0',
     blank:$('blank').checked?'1':'0', dimEn:$('dimEn').checked?'1':'0',
+    dtShow:$('dtShow').checked?'1':'0', dtIv:$('dtIv').value,
     dimS:$('dimS').value, dimE:$('dimE').value, dimLv:$('dimLv').value,
     tz:$('tz').value||'CST-8', ntp1:$('ntp1').value, ntp2:$('ntp2').value});
   const r=await (await fetch('/api/save',{method:'POST',body:p})).json();
@@ -555,6 +562,8 @@ static void hSave() {
   n.blink      = server.arg("blink") == "1";
   n.fmt24      = server.arg("f24") == "1";
   n.blankLead  = server.arg("blank") == "1";
+  n.dateShow   = server.arg("dtShow") == "1";
+  n.dateInterval = (uint16_t)constrain(server.arg("dtIv").toInt(), 1, DATE_MAX_INTERVAL);
   n.dimEnable  = server.arg("dimEn") == "1";
   strlcpy(n.dimStart, server.arg("dimS").c_str(), sizeof(n.dimStart));
   strlcpy(n.dimEnd,   server.arg("dimE").c_str(),   sizeof(n.dimEnd));
@@ -686,12 +695,13 @@ static void hStatus() {
     }
   }
 
-  char js[1400];   // 加字段时同步调大，否则 snprintf 会截断 JSON
+  char js[1600];   // 加字段时同步调大，否则 snprintf 会截断 JSON
   snprintf(js, sizeof(js),
     "{\"mode\":\"%s\",\"ap\":\"%s\",\"ip\":\"%s\",\"wifi\":%d,\"ssid\":\"%s\",\"rssi\":%d,"
     "\"now\":\"%s\",\"sync\":%d,\"lastSync\":\"%s\",\"up\":%lu,\"heap\":%u,\"slot\":\"%s\","
     "\"bri\":%d,\"blink\":%d,\"f24\":%d,\"blank\":%d,"
     "\"dimEn\":%d,\"dimS\":\"%s\",\"dimE\":\"%s\",\"dimLv\":%d,"
+    "\"dtShow\":%d,\"dtIv\":%u,\"datePh\":%d,\"disp\":\"%s\","
     "\"tz\":\"%s\",\"ntp1\":\"%s\",\"ntp2\":\"%s\","
     "\"ring\":%d,\"ringSec\":%lu,\"alarmN\":%u}",
     portal ? "portal" : "sta", apEsc, ip, wifiUp ? 1 : 0, ssidEsc,
@@ -700,6 +710,8 @@ static void hStatus() {
     (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), slot,
     cfg.brightness, cfg.blink ? 1 : 0, cfg.fmt24 ? 1 : 0, cfg.blankLead ? 1 : 0,
     cfg.dimEnable ? 1 : 0, cfg.dimStart, cfg.dimEnd, cfg.dimLevel,
+    cfg.dateShow ? 1 : 0, (unsigned)cfg.dateInterval, display_datePhase() ? 1 : 0,
+    display_shown(),
     tzEsc, n1Esc, n2Esc,
     alarm_mgr::isRinging() ? 1 : 0, (unsigned long)alarm_mgr::remainSec(),
     (unsigned)alarm_mgr::list().count);

@@ -31,6 +31,7 @@ static bool lastColon = false;
 static bool lastValid = false;
 static uint8_t lastBri = 0xFF;  // 0xFF = 未初始化，强制首次写入
 static bool lastRing = false;   // 上一次渲染时的闹铃状态（变了就打日志）
+static bool lastDatePhase = false;  // 上一次渲染时是不是日期相位（变了就打日志）
 
 static uint8_t fontOf(int v) {
   if (v == -1) return SEG7_BLANK;
@@ -58,6 +59,11 @@ static void drawColon(bool on) {
 
 static void flushRam() { tm1629a::writeRam(shadow); }
 
+// 当前屏幕上的内容（5 个字符："HH:MM"，冒号位置空格表示灭）。
+// 数码管没法从外面直接看，把渲染结果报出来，网页状态里就能确认到底显示了什么。
+static char g_shown[8] = "     ";
+const char *display_shown() { return g_shown; }
+
 static bool dimNow(const ClockSettings &cfg) {
   if (!cfg.dimEnable) return false;
   time_t t = time(nullptr);
@@ -68,6 +74,14 @@ static bool dimNow(const ClockSettings &cfg) {
   int s = atoi(cfg.dimStart) * 60 + atoi(cfg.dimStart + 3);
   int e = atoi(cfg.dimEnd) * 60 + atoi(cfg.dimEnd + 3);
   return (s <= e) ? (cur >= s && cur < e) : (cur >= s || cur < e);  // 支持跨午夜
+}
+
+// 时间/日期交替：以 millis 为基准分相位（偶数相位=时间，奇数相位=日期）。
+// 用"有没有冒号"区分两种画面：时间带冒号，日期不带。
+static bool datePhaseNow(const ClockSettings &cfg) {
+  if (!cfg.dateShow || cfg.dateInterval < 1) return false;
+  uint32_t iv = (uint32_t)cfg.dateInterval * 1000UL;
+  return (((millis() / iv) & 1) == 1);
 }
 
 static void renderClock() {
@@ -86,15 +100,31 @@ static void renderClock() {
   bool colon = false;
   uint8_t bri = cfg.brightness;
 
+  // 时间/日期交替：以 millis 为基准分相位（偶数相位=时间，奇数相位=日期）。
+  bool datePhase = datePhaseNow(cfg);
+  if (datePhase != lastDatePhase) {
+    lastDatePhase = datePhase;
+    Serial.printf("[display] 切换到%s显示\n", datePhase ? "日期" : "时间");
+  }
+
   if (time(nullptr) > (time_t)TIME_VALID_EPOCH) {
     time_t t = time(nullptr);
     struct tm lt;
     localtime_r(&t, &lt);
-    int h = cfg.fmt24 ? lt.tm_hour : ((lt.tm_hour % 12 == 0) ? 12 : lt.tm_hour % 12);
-    v[0] = h / 10; v[1] = h % 10;
-    v[2] = lt.tm_min / 10; v[3] = lt.tm_min % 10;
-    if (cfg.blankLead && v[0] == 0) v[0] = -1;
-    colon = cfg.blink ? (((millis() / 500) & 1) == 0) : true;
+    if (datePhase) {
+      // 日期：月日。左边两位月、右边两位日；月的前导零按 blankLead 决定，
+      // 日固定两位（05 就是 05，不写成 " 5"），冒号灭掉以示和时间的区别。
+      int mo = lt.tm_mon + 1, d = lt.tm_mday;
+      v[0] = mo / 10; v[1] = mo % 10; v[2] = d / 10; v[3] = d % 10;
+      if (cfg.blankLead && v[0] == 0) v[0] = -1;
+      colon = false;
+    } else {
+      int h = cfg.fmt24 ? lt.tm_hour : ((lt.tm_hour % 12 == 0) ? 12 : lt.tm_hour % 12);
+      v[0] = h / 10; v[1] = h % 10;
+      v[2] = lt.tm_min / 10; v[3] = lt.tm_min % 10;
+      if (cfg.blankLead && v[0] == 0) v[0] = -1;
+      colon = cfg.blink ? (((millis() / 500) & 1) == 0) : true;
+    }
     if (dimNow(cfg)) bri = cfg.dimLevel;
   }
 
@@ -104,6 +134,18 @@ static void renderClock() {
   }
 
   uint8_t nf[4] = {fontOf(v[0]), fontOf(v[1]), fontOf(v[2]), fontOf(v[3])};
+  // 记录本次渲染的字符（给 /api/status 用）
+  {
+    char s[6];
+    for (int i = 0; i < 4; i++) {
+      if (v[i] == -2)     s[i] = '-';
+      else if (v[i] < 0)  s[i] = ' ';
+      else                s[i] = (char)('0' + v[i]);
+    }
+    s[4] = colon ? ':' : ' ';
+    s[5] = 0;
+    strlcpy(g_shown, s, sizeof(g_shown));
+  }
   if (!lastValid || memcmp(nf, lastFont, 4) != 0 || colon != lastColon) {
     memcpy(lastFont, nf, 4);
     lastColon = colon;
@@ -217,6 +259,10 @@ void display_init() {
 
 void display_push(const UiCmd &c) {
   xQueueSend(q, &c, 0);  // 探测命令丢了重发即可，不阻塞网页线程
+}
+
+bool display_datePhase() {
+  return datePhaseNow(settings_snapshot());
 }
 
 // 推进到第 n 个启动阶段：全屏快闪 n 次，等闪完再返回。

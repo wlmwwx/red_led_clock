@@ -17,6 +17,8 @@ struct ClockSettings {
   bool blink;           // 冒号 1Hz 闪烁
   bool fmt24;           // true=24 小时制
   bool blankLead;       // 熄灭小时前导零（9:41 而非 09:41）
+  bool dateShow;        // 时间/日期交替显示（日期显示月日）
+  uint16_t dateInterval;// 交替间隔秒数（时间显示 N 秒，日期显示 N 秒）
   bool dimEnable;       // 夜间定时降亮度
   char dimStart[6];     // "HH:MM"
   char dimEnd[6];       // "HH:MM"（支持跨午夜，如 23:00→07:00）

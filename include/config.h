@@ -12,7 +12,7 @@
 
 #define AP_SSID_PREFIX  "RedLedClock-"   // 配网热点名，后接 MAC 末 4 位
 #define HOSTNAME        "redclock"       // mDNS: http://redclock.local
-#define FIRMWARE_VER    "0.3.0"
+#define FIRMWARE_VER    "0.4.0"
 
 // NTP 时间有效性判定阈值（晚于此时间点即认为已校准）
 #define TIME_VALID_EPOCH 1700000000ULL   // 2023-11-14
@@ -35,6 +35,13 @@
 #define MAX_ALARMS             8  // 最多几组闹铃
 #define ALARM_DEFAULT_DURATION 60 // 闹铃默认持续秒数（可在网页里改）
 #define ALARM_MAX_DURATION     600 // 闹铃最长持续秒数
+
+// ============================================================
+// 日期交替显示
+// ============================================================
+// 开启后屏幕上每 DATE_DEFAULT_INTERVAL 秒在"时间"和"日期(月日)"之间切换一次。
+#define DATE_DEFAULT_INTERVAL 10   // 默认交替间隔（秒）
+#define DATE_MAX_INTERVAL     600  // 交替间隔上限（秒）
 
 // FreeRTOS 任务参数
 #define TASK_UI_STACK   4096

@@ -206,6 +206,9 @@ bit6=周六，`0` = 只在当天响一次。
 - **SNTP API**：`net_mgr.cpp` 用的是 IDF 4.4 版 `esp_sntp.h`（`esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL)`、`sntp_set_time_sync_notification_cb`）。
   换核心版本后 API 命名会变（3.x 把 `esp_sntp_*` 改成了 `esp_netif_sntp_*`，同步通知回调签名也变），以当版头文件为准。
 - **时区**：POSIX TZ 串（`CST-8` = UTC+8，注意符号方向与 POSIX 相反）。用 `setenv("TZ", ...)` + `tzset()` 设置，`localtime_r()` 读取。
+- **日期交替显示**：`display.cpp` 的 `datePhaseNow()` 用 `millis()/间隔` 的奇偶分相位——不基于真实时间，
+  改间隔后相位立即按新周期重排（无需时间源）。日期画面 = 月日 + 冒号灭（"有没有冒号"就是时间/日期的视觉区分）。
+  数码管内容从外面看不到，`/api/status` 里的 `disp` 字段（如 `"9:41 "`）是渲染结果的文本快照，验证显示逻辑就看它。
 - **断电丢时间**：C3 无 RTC，冷启动未 NTP 校准前显示 `----`。`TIME_VALID_EPOCH` 是"是否已校准"的判据。
 - **captive portal**：AP 模式下 `server.onNotFound` 把所有未知路径 302 重定向到门户根，这是安卓弹出配网页面的关键，不能省。
 - **重启时机**：`web_app.cpp` 的重启一律用 `restartAtMs = millis() + 延迟` 延后执行，保证 HTTP 响应先送达。
@@ -216,7 +219,7 @@ bit6=周六，`0` = 只在当天响一次。
   对象，`begin()/put*/end()` 必须成对、不能被打断。所以另有一把 `nvsLock` 专门护住
   NVS 段——网页线程和闹铃任务都可能调 `settings_commit()`，共用一个实例会交错写坏。
 - **网页资源全部内联**在 `web_app.cpp` 的 `R"HTML(...)HTML"` 原始字符串里（离线可用，无外部依赖）。改 UI 时注意 HTML 里用 `__VER__` 占位符替换版本号。
-- `web_app.cpp` 的 JSON 手写拼接用固定大小栈缓冲（`hStatus` 的 `js[1400]`）——加字段时要同步调大，否则被截断。
+- `web_app.cpp` 的 JSON 手写拼接用固定大小栈缓冲（`hStatus` 的 `js[1600]`）——加字段时要同步调大，否则被截断。
 - **按钮按下反馈**：移动端浏览器的 `:active` 状态太短，按下去几乎看不出来。所以 CSS 同时写了
   `button:active,button.pressed{...}`，并用 `pointerdown` 给按钮强制加 `.pressed` 类、
   `pointerup`/`pointercancel` 移除。四个页面共用同一段样式和脚本，新增页面要一并带上。

@@ -3,6 +3,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include "settings.h"
+#include "config.h"
 
 ClockSettings g_cfg;
 
@@ -21,6 +22,8 @@ static void applyDefaults() {
   g_cfg.blink      = true;
   g_cfg.fmt24      = true;
   g_cfg.blankLead  = true;
+  g_cfg.dateShow   = true;  // 默认交替显示月日
+  g_cfg.dateInterval = DATE_DEFAULT_INTERVAL;
   g_cfg.dimEnable  = false;  // 默认关：避免夜里调试时以为屏幕坏了
   strlcpy(g_cfg.dimStart, "23:00", sizeof(g_cfg.dimStart));
   strlcpy(g_cfg.dimEnd,   "07:00", sizeof(g_cfg.dimEnd));
@@ -54,6 +57,9 @@ void settings_load() {
   g_cfg.blink      = nvs.getBool("blink",  g_cfg.blink);
   g_cfg.fmt24      = nvs.getBool("fmt24",  g_cfg.fmt24);
   g_cfg.blankLead  = nvs.getBool("blank",  g_cfg.blankLead);
+  g_cfg.dateShow   = nvs.getBool("dtShow", g_cfg.dateShow);
+  g_cfg.dateInterval = (uint16_t)constrain(nvs.getUChar("dtIv", (uint8_t)g_cfg.dateInterval),
+                                            1, DATE_MAX_INTERVAL);
   g_cfg.dimEnable  = nvs.getBool("dimEn",  g_cfg.dimEnable);
   loadStr(nvs, "dimS", g_cfg.dimStart, sizeof(g_cfg.dimStart), "23:00");
   loadStr(nvs, "dimE", g_cfg.dimEnd,   sizeof(g_cfg.dimEnd),   "07:00");
@@ -87,6 +93,8 @@ void settings_commit(const ClockSettings &c) {
   nvs.putBool("blink",  c.blink);
   nvs.putBool("fmt24",  c.fmt24);
   nvs.putBool("blank",  c.blankLead);
+  nvs.putBool("dtShow", c.dateShow);
+  nvs.putUChar("dtIv",  (uint8_t)constrain(c.dateInterval, 1, DATE_MAX_INTERVAL));
   nvs.putBool("dimEn",  c.dimEnable);
   nvs.putString("dimS", c.dimStart);
   nvs.putString("dimE", c.dimEnd);

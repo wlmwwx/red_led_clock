@@ -25,6 +25,8 @@ struct UiCmd {
 
 void display_init();                    // 创建 UI 任务（含上电全屏自检）
 void display_push(const UiCmd &c);      // 任意线程调用；队列满则丢弃
+bool display_datePhase();              // 当前是不是日期相位（网页状态里显示用）
+const char *display_shown();           // 当前屏幕内容，如 "12:34" / "1130"
 
 // --- 启动阶段指示 -------------------------------------------------------
 // 开机时全屏快闪 N 次 = "已经走到第 N 步"。没有串口/逻辑分析仪时，
